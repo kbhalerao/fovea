@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     io::{BufRead, BufReader, BufWriter, Read, Write},
+    sync::mpsc,
     num::NonZeroU16,
     process::{ChildStdin, ChildStdout, Command, Stdio},
     sync::{
@@ -582,17 +583,37 @@ impl TermInputModes {
     }
 }
 
-pub(crate) fn write_frame(
-    w: &mut BufWriter<ChildStdin>,
-    channel: u32,
-    kind: u8,
-    payload: &[u8],
-) -> std::io::Result<()> {
-    w.write_all(&channel.to_le_bytes())?;
-    w.write_all(&[kind])?;
-    w.write_all(&(payload.len() as u32).to_le_bytes())?;
-    w.write_all(payload)?;
-    w.flush()
+/// Outbound frames for the `hc connect` stdin. A dedicated writer thread owns the pipe,
+/// so a stalled `hc` cannot block the UI thread or the reader thread.
+pub(crate) type FrameTx = mpsc::Sender<Vec<u8>>;
+
+pub(crate) fn encode_frame(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(9 + payload.len());
+    buf.extend_from_slice(&channel.to_le_bytes());
+    buf.push(kind);
+    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    buf.extend_from_slice(payload);
+    buf
+}
+
+pub(crate) fn write_frame(w: &FrameTx, channel: u32, kind: u8, payload: &[u8]) -> bool {
+    w.send(encode_frame(channel, kind, payload)).is_ok()
+}
+
+fn run_frame_writer(mut w: BufWriter<ChildStdin>, rx: mpsc::Receiver<Vec<u8>>) {
+    while let Ok(buf) = rx.recv() {
+        if w.write_all(&buf).is_err() {
+            return;
+        }
+        while let Ok(more) = rx.try_recv() {
+            if w.write_all(&more).is_err() {
+                return;
+            }
+        }
+        if w.flush().is_err() {
+            return;
+        }
+    }
 }
 
 pub(crate) fn read_frame(r: &mut BufReader<ChildStdout>) -> std::io::Result<(u32, u8, Vec<u8>)> {
@@ -633,14 +654,17 @@ pub(crate) struct PtyState {
     pub(crate) modes: TermInputModes,
     pub(crate) parser: vt100::Parser,
     pub(crate) rev: u64,
+    /// Primary output parsed but not yet published (held back by `?2026` sync).
+    pub(crate) primary_dirty: bool,
 }
 
 pub(crate) struct LiveTerminalShared {
-    pub(crate) writer: Mutex<Option<BufWriter<ChildStdin>>>,
+    pub(crate) writer: Mutex<Option<FrameTx>>,
     pub(crate) state: Mutex<PtyState>,
     pub(crate) latest_frames: Mutex<(u64, HashMap<String, Arc<VtFrame>>)>,
     pub(crate) latest_cv: Condvar,
     pub(crate) wake_cv: Condvar,
+    pub(crate) sync_cv: Condvar,
     pub(crate) stop: AtomicBool,
 }
 
@@ -664,7 +688,7 @@ impl LiveTerminalHandle {
     }
 
     pub(crate) fn send_attach_req(
-        w: &mut BufWriter<ChildStdin>,
+        w: &FrameTx,
         s: &mut PtyState,
         addr: String,
         cols: u16,
@@ -692,7 +716,7 @@ impl LiveTerminalHandle {
     }
 
     pub(crate) fn send_observer_attach_req(
-        w: &mut BufWriter<ChildStdin>,
+        w: &FrameTx,
         s: &mut PtyState,
         addr: String,
     ) {
@@ -920,7 +944,7 @@ impl LiveTerminalHandle {
             return false;
         };
         if let Some(w) = w_guard.as_mut() {
-            write_frame(w, channel, FRAME_DATA, bytes).is_ok()
+            write_frame(w, channel, FRAME_DATA, bytes)
         } else {
             false
         }
@@ -953,11 +977,67 @@ impl LiveTerminalHandle {
         }
         self.0.wake_cv.notify_all();
         self.0.latest_cv.notify_all();
+        self.0.sync_cv.notify_all();
     }
 }
 
-pub(crate) fn start_live_terminal() -> LiveTerminalHandle {
-    let shared = Arc::new(LiveTerminalShared {
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+const SYNC_OUTPUT_TIMEOUT: Duration = Duration::from_millis(60);
+
+/// Publishes the primary screen if it is dirty and no `?2026` sync holds it back, or if the
+/// sync has run past `SYNC_OUTPUT_TIMEOUT`. Returns the time left when the sync still holds it.
+fn publish_primary_if_due(handle: &LiveTerminalHandle, s: &mut PtyState) -> Option<Duration> {
+    if !s.primary_dirty {
+        return None;
+    }
+    if s.modes.sync_output {
+        let waited = s
+            .modes
+            .sync_started
+            .map_or(SYNC_OUTPUT_TIMEOUT, |t| t.elapsed());
+        if waited < SYNC_OUTPUT_TIMEOUT {
+            return Some(SYNC_OUTPUT_TIMEOUT - waited);
+        }
+        s.modes.sync_output = false;
+        s.modes.sync_started = None;
+    }
+    if let Some(addr) = s.active_addr.clone() {
+        handle.publish_locked(s, &addr);
+    }
+    s.primary_dirty = false;
+    None
+}
+
+/// Publishes a screen held back by a `?2026` sync that never closes, for example when the
+/// program stalls or dies mid-update. The reader thread publishes only when bytes arrive.
+fn run_sync_flush(handle: LiveTerminalHandle) {
+    let Ok(mut s) = handle.0.state.lock() else {
+        return;
+    };
+    while !handle.0.stop.load(Ordering::Relaxed) {
+        let next = match publish_primary_if_due(&handle, &mut s) {
+            Some(wait) => handle.0.sync_cv.wait_timeout(s, wait).ok().map(|(g, _)| g),
+            None => handle.0.sync_cv.wait(s).ok(),
+        };
+        let Some(g) = next else {
+            return;
+        };
+        s = g;
+    }
+}
+
+/// Waits before the next `hc connect` attempt. A focus change wakes it early.
+fn reconnect_backoff(handle: &LiveTerminalHandle) {
+    if handle.0.stop.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(s) = handle.0.state.lock() {
+        let _ = handle.0.wake_cv.wait_timeout(s, Duration::from_millis(300));
+    }
+}
+
+fn new_live_terminal_shared() -> Arc<LiveTerminalShared> {
+    Arc::new(LiveTerminalShared {
         writer: Mutex::new(None),
         state: Mutex::new(PtyState {
             desired_addr: None,
@@ -979,14 +1059,24 @@ pub(crate) fn start_live_terminal() -> LiveTerminalHandle {
                 2000,
             ),
             rev: 0,
+            primary_dirty: false,
         }),
         latest_frames: Mutex::new((0, HashMap::new())),
         latest_cv: Condvar::new(),
         wake_cv: Condvar::new(),
+        sync_cv: Condvar::new(),
         stop: AtomicBool::new(false),
-    });
+    })
+}
+
+pub(crate) fn start_live_terminal() -> LiveTerminalHandle {
+    let shared = new_live_terminal_shared();
 
     let handle = LiveTerminalHandle(Arc::clone(&shared));
+    let flush_handle = handle.clone();
+    let _ = std::thread::Builder::new()
+        .name("fovea-hc-vt-sync".to_string())
+        .spawn(move || run_sync_flush(flush_handle));
     let thread_handle = handle.clone();
     let _ = std::thread::Builder::new()
         .name("fovea-hc-vt".to_string())
@@ -1001,30 +1091,22 @@ pub(crate) fn start_live_terminal() -> LiveTerminalHandle {
                 {
                     Ok(c) => c,
                     Err(_) => {
-                        if let Ok(s) = thread_handle.0.state.lock() {
-                            let _ = thread_handle
-                                .0
-                                .wake_cv
-                                .wait_timeout(s, Duration::from_millis(300));
-                        }
+                        reconnect_backoff(&thread_handle);
                         continue;
                     }
                 };
-
-                let Some(stdin) = child.stdin.take() else {
+                let fail = |child: &mut std::process::Child| {
                     let _ = child.kill();
                     let _ = child.wait();
-                    continue;
+                    reconnect_backoff(&thread_handle);
                 };
-                let Some(stdout) = child.stdout.take() else {
-                    let _ = child.kill();
-                    let _ = child.wait();
+
+                let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+                    fail(&mut child);
                     continue;
                 };
 
                 let mut writer = BufWriter::new(stdin);
-                let mut reader = BufReader::new(stdout);
-
                 if writer
                     .write_all(
                         b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"framed\":true}}\n",
@@ -1032,17 +1114,33 @@ pub(crate) fn start_live_terminal() -> LiveTerminalHandle {
                     .is_err()
                     || writer.flush().is_err()
                 {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    fail(&mut child);
                     continue;
                 }
 
-                let mut hello_reply = String::new();
-                if reader.read_line(&mut hello_reply).ok().unwrap_or(0) == 0 {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    continue;
-                }
+                // Read the hello reply on a helper thread so a silent `hc connect` cannot hang
+                // this thread. Killing the child on timeout ends the helper's read.
+                let (hello_tx, hello_rx) = mpsc::channel();
+                let _ = std::thread::Builder::new()
+                    .name("fovea-hc-hello".to_string())
+                    .spawn(move || {
+                        let mut reader = BufReader::new(stdout);
+                        let mut reply = String::new();
+                        let ok = reader.read_line(&mut reply).ok().unwrap_or(0) > 0;
+                        let _ = hello_tx.send(ok.then_some(reader));
+                    });
+                let mut reader = match hello_rx.recv_timeout(HELLO_TIMEOUT) {
+                    Ok(Some(r)) => r,
+                    _ => {
+                        fail(&mut child);
+                        continue;
+                    }
+                };
+
+                let (tx, rx) = mpsc::channel::<Vec<u8>>();
+                let _ = std::thread::Builder::new()
+                    .name("fovea-hc-vt-writer".to_string())
+                    .spawn(move || run_frame_writer(writer, rx));
 
                 {
                     if let Ok(mut w_guard) = thread_handle.0.writer.lock()
@@ -1059,7 +1157,7 @@ pub(crate) fn start_live_terminal() -> LiveTerminalHandle {
                             let cols = s_guard.desired_cols;
                             let rows = s_guard.desired_rows;
                             LiveTerminalHandle::send_attach_req(
-                                &mut writer,
+                                &tx,
                                 &mut s_guard,
                                 addr,
                                 cols,
@@ -1070,17 +1168,16 @@ pub(crate) fn start_live_terminal() -> LiveTerminalHandle {
                         for obs_addr in obs_list {
                             if s_guard.desired_addr.as_deref() != Some(obs_addr.as_str()) {
                                 LiveTerminalHandle::send_observer_attach_req(
-                                    &mut writer,
+                                    &tx,
                                     &mut s_guard,
                                     obs_addr,
                                 );
                             }
                         }
-                        *w_guard = Some(writer);
+                        *w_guard = Some(tx);
                     }
                 }
 
-                let mut primary_dirty = false;
                 let mut dirty_observers: HashSet<u32> = HashSet::new();
 
                 while !thread_handle.0.stop.load(Ordering::Relaxed) {
@@ -1134,7 +1231,7 @@ pub(crate) fn start_live_terminal() -> LiveTerminalHandle {
                                         let _ = write_frame(w, chan_u32, FRAME_FOCUS, &[1u8]);
                                     }
                                     thread_handle.publish_locked(&mut s_guard, &addr);
-                                    primary_dirty = false;
+                                    s_guard.primary_dirty = false;
                                 } else if let Some(w) = w_guard.as_mut() {
                                     let _ = write_frame(w, chan_u32, FRAME_CLOSE, &[]);
                                 }
@@ -1190,7 +1287,7 @@ pub(crate) fn start_live_terminal() -> LiveTerminalHandle {
                                         }
                                         s_guard.modes.feed(&payload);
                                         s_guard.parser.process(&payload);
-                                        primary_dirty = true;
+                                        s_guard.primary_dirty = true;
                                     }
                                 }
                                 FRAME_RESIZE => {
@@ -1206,13 +1303,13 @@ pub(crate) fn start_live_terminal() -> LiveTerminalHandle {
                                         {
                                             s_guard.parser.set_size(rows_nz, cols_nz);
                                         }
-                                        primary_dirty = true;
+                                        s_guard.primary_dirty = true;
                                     }
                                 }
                                 FRAME_CLOSE => {
                                     s_guard.active_channel = None;
                                     s_guard.active_addr = None;
-                                    primary_dirty = false;
+                                    s_guard.primary_dirty = false;
                                 }
                                 _ => {}
                             }
@@ -1256,25 +1353,13 @@ pub(crate) fn start_live_terminal() -> LiveTerminalHandle {
                     }
 
                     // Coalesce burst frames and wait for DEC Synchronized Output (`?2026l`) before publishing
-                    if reader.buffer().len() < 9 && (primary_dirty || !dirty_observers.is_empty()) {
+                    if reader.buffer().len() < 9 {
                         let Ok(mut s_guard) = thread_handle.0.state.lock() else {
                             break;
                         };
-                        if primary_dirty {
-                            let sync_timed_out = s_guard
-                                .modes
-                                .sync_started
-                                .is_some_and(|t| t.elapsed() >= Duration::from_millis(60));
-                            if !s_guard.modes.sync_output || sync_timed_out {
-                                if sync_timed_out {
-                                    s_guard.modes.sync_output = false;
-                                    s_guard.modes.sync_started = None;
-                                }
-                                if let Some(addr) = s_guard.active_addr.clone() {
-                                    thread_handle.publish_locked(&mut s_guard, &addr);
-                                }
-                                primary_dirty = false;
-                            }
+                        if publish_primary_if_due(&thread_handle, &mut s_guard).is_some() {
+                            // The sync flush thread publishes if `?2026l` never arrives.
+                            thread_handle.0.sync_cv.notify_one();
                         }
                         if !dirty_observers.is_empty() {
                             let mut rev = s_guard.rev;
@@ -1517,6 +1602,23 @@ pub(crate) fn encode_pty_key_up(ev: &KeyUpEvent, kitty_flags: u32) -> Option<Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primary_publish_waits_for_sync_then_times_out() {
+        let handle = LiveTerminalHandle(new_live_terminal_shared());
+        let mut s = handle.0.state.lock().unwrap();
+        s.active_addr = Some("t1".to_string());
+        s.primary_dirty = true;
+        s.modes.feed(b"\x1b[?2026h");
+        assert!(publish_primary_if_due(&handle, &mut s).is_some());
+        assert!(s.primary_dirty);
+
+        s.modes.sync_started = Some(Instant::now() - SYNC_OUTPUT_TIMEOUT);
+        assert!(publish_primary_if_due(&handle, &mut s).is_none());
+        assert!(!s.primary_dirty);
+        assert!(!s.modes.sync_output);
+        assert!(handle.0.latest_frames.lock().unwrap().1.contains_key("t1"));
+    }
 
     #[test]
     fn term_input_modes_tracks_sync_output_and_kitty_stack() {

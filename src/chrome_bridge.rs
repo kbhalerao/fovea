@@ -12,6 +12,11 @@ use serde::{Deserialize, Serialize};
 use crate::carousel::CarouselNode;
 
 pub(crate) const CHROME_BRIDGE_ADDR: &str = "127.0.0.1:47821";
+const BRIDGE_HEADER: &str = "x-fovea-bridge";
+
+pub(crate) fn bridge_request_allowed(has_bridge_header: bool, origin: Option<&str>) -> bool {
+    has_bridge_header && origin.is_none_or(|o| o.starts_with("chrome-extension://"))
+}
 
 #[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChromeTab {
@@ -122,15 +127,33 @@ pub(crate) fn handle_bridge_conn(
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("");
 
-    let content_length: usize = lines
-        .find_map(|line| {
-            let (k, v) = line.split_once(':')?;
-            k.eq_ignore_ascii_case("content-length")
-                .then(|| v.trim().parse().ok())
-                .flatten()
-        })
-        .unwrap_or(0)
-        .min(4 * 1024 * 1024);
+    let mut content_length: usize = 0;
+    let mut has_bridge_header = false;
+    let mut origin: Option<&str> = None;
+    for line in lines {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let (k, v) = (k.trim(), v.trim());
+        if k.eq_ignore_ascii_case("content-length") {
+            content_length = v.parse().unwrap_or(0);
+        } else if k.eq_ignore_ascii_case(BRIDGE_HEADER) {
+            has_bridge_header = true;
+        } else if k.eq_ignore_ascii_case("origin") {
+            origin = Some(v);
+        }
+    }
+    let content_length = content_length.min(4 * 1024 * 1024);
+
+    // Web pages can reach this port too. A custom header cannot be sent cross-origin
+    // without a CORS preflight, and the preflight below grants nothing, so only the
+    // extension (which has host permission and skips CORS) passes.
+    if !bridge_request_allowed(has_bridge_header, origin) {
+        let _ = stream.write_all(
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    }
 
     while buf.len() < header_end + content_length {
         match stream.read(&mut tmp) {
@@ -168,18 +191,13 @@ pub(crate) fn handle_bridge_conn(
             let json = serde_json::to_vec(&cmd).unwrap_or_else(|_| b"null".to_vec());
             write_http_response(&mut stream, "application/json", &json);
         }
-        ("OPTIONS", _) => {
-            let _ = stream.write_all(
-                b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n",
-            );
-        }
         _ => write_http_response(&mut stream, "text/plain", b"not found"),
     }
 }
 
 pub(crate) fn write_http_response(stream: &mut TcpStream, content_type: &str, body: &[u8]) {
     let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(header.as_bytes());
@@ -330,6 +348,15 @@ pub(crate) fn match_related_tabs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_requires_header_and_extension_origin() {
+        assert!(bridge_request_allowed(true, None));
+        assert!(bridge_request_allowed(true, Some("chrome-extension://abc")));
+        assert!(!bridge_request_allowed(false, None));
+        assert!(!bridge_request_allowed(false, Some("chrome-extension://abc")));
+        assert!(!bridge_request_allowed(true, Some("https://evil.example")));
+    }
     use std::collections::HashMap;
     use crate::herdr::HcTerminal;
 

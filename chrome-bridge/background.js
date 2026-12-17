@@ -1,4 +1,6 @@
 const BASE = "http://127.0.0.1:47821";
+// Fovea rejects requests without this header, so web pages cannot drive the bridge.
+const BRIDGE_HEADERS = { "X-Fovea-Bridge": "1" };
 
 let polling = false;
 let pushTimer = null;
@@ -15,7 +17,7 @@ async function pushTabs() {
     }));
     await fetch(`${BASE}/tabs`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { ...BRIDGE_HEADERS, "Content-Type": "application/json" },
       body: JSON.stringify({ tabs }),
     });
   } catch {
@@ -60,7 +62,7 @@ async function pollLoop() {
     while (true) {
       let backoffMs = 0;
       try {
-        const res = await fetch(`${BASE}/cmd`);
+        const res = await fetch(`${BASE}/cmd`, { headers: BRIDGE_HEADERS });
         if (res.ok) {
           const cmd = await res.json();
           if (cmd) {
