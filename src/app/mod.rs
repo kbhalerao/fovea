@@ -14,11 +14,14 @@ use gpui::{
 };
 
 use crate::{
-    carousel::{CarouselNode, FocusMode, ResizeEdge},
+    carousel::{CarouselNode, FocusMode, ResizeEdge, golden_fovea_size, golden_rect_fit},
     chrome_bridge::{ChromeBridgeShared, ChromeCmdQueue, start_chrome_bridge},
     herdr::fetch_hc_ls,
     slash::{SlashCmd, load_global_slash_commands},
-    state::load_persisted_state,
+    state::{
+        DEFAULT_FULLSCREEN_MAX_COLS, DEFAULT_TERM_FONT_PX, DEFAULT_UI_FONT_PX,
+        FoveaPersistedState, load_persisted_state, save_persisted_state,
+    },
     vt::{LiveTerminalHandle, VtFrame, start_live_terminal},
 };
 
@@ -32,6 +35,7 @@ pub(crate) struct FoveaApp {
     pub(super) vt_frames: HashMap<String, VtFrame>,
     pub(super) pinned_addrs: Vec<String>,
     pub(super) dock_hover_addr: Option<String>,
+    pub(super) dock_pointer_inside: bool,
     pub(super) last_peek_addr: Option<String>,
     pub(super) peek_t: f32,
     pub(super) peek_vel: f32,
@@ -83,6 +87,11 @@ pub(crate) struct FoveaApp {
     pub(super) global_slash_cmds: Vec<SlashCmd>,
     pub(super) project_slash_cmds: (String, Vec<SlashCmd>),
     pub(super) slash_selected: usize,
+    pub(super) ui_font_px: f32,
+    pub(super) term_font_px: f32,
+    pub(super) fullscreen_max_cols: u16,
+    pub(super) show_terrain: bool,
+    pub(super) settings_open: bool,
 }
 
 impl Drop for FoveaApp {
@@ -96,18 +105,36 @@ impl FoveaApp {
         let (chrome_shared, chrome_cmd_queue) = start_chrome_bridge();
         let live_terminal = start_live_terminal();
         let persisted = load_persisted_state();
-        let default_w = (f32::from(initial_viewport.width) * 0.48).clamp(640.0, 2200.0);
-        let default_h = (f32::from(initial_viewport.height) * 0.60).clamp(440.0, 1500.0);
-        let panel_w = persisted
+        let vw = f32::from(initial_viewport.width).max(800.0);
+        let vh = f32::from(initial_viewport.height).max(560.0);
+        let (default_w, default_h) = golden_fovea_size(vw, vh);
+        let raw_w = persisted
             .as_ref()
             .map(|p| p.panel_w)
             .unwrap_or(default_w)
-            .clamp(360.0, (f32::from(initial_viewport.width) - 80.0).max(400.0));
-        let panel_h = persisted
+            .clamp(420.0, (vw - 80.0).max(420.0));
+        let raw_h = persisted
             .as_ref()
             .map(|p| p.panel_h)
             .unwrap_or(default_h)
-            .clamp(260.0, (f32::from(initial_viewport.height) - 110.0).max(300.0));
+            .clamp(260.0, (vh - 130.0).max(300.0));
+        let (panel_w, panel_h) = golden_rect_fit(raw_w, raw_h);
+        let ui_font_px = persisted
+            .as_ref()
+            .map(|p| p.ui_font_px.clamp(12.0, 22.0))
+            .unwrap_or(DEFAULT_UI_FONT_PX);
+        let term_font_px = persisted
+            .as_ref()
+            .map(|p| p.term_font_px.clamp(13.0, 28.0))
+            .unwrap_or(DEFAULT_TERM_FONT_PX);
+        let fullscreen_max_cols = persisted
+            .as_ref()
+            .map(|p| p.fullscreen_max_cols)
+            .unwrap_or(DEFAULT_FULLSCREEN_MAX_COLS);
+        let show_terrain = persisted
+            .as_ref()
+            .map(|p| p.show_terrain)
+            .unwrap_or(true);
 
         let persisted_font = persisted
             .as_ref()
@@ -126,6 +153,7 @@ impl FoveaApp {
             vt_frames: HashMap::new(),
             pinned_addrs: Vec::new(),
             dock_hover_addr: None,
+            dock_pointer_inside: false,
             last_peek_addr: None,
             peek_t: 0.0,
             peek_vel: 0.0,
@@ -176,6 +204,11 @@ impl FoveaApp {
             global_slash_cmds: load_global_slash_commands(),
             project_slash_cmds: (String::new(), Vec::new()),
             slash_selected: 0,
+            ui_font_px,
+            term_font_px,
+            fullscreen_max_cols,
+            show_terrain,
+            settings_open: false,
         };
         app.start_terminal_receiver(cx);
         app.start_fleet_poller(cx);
@@ -272,7 +305,22 @@ impl FoveaApp {
                                 changed_visible = true;
                             }
                         }
-                        for addr in app.base_plane_addrs().into_iter().chain(app.active_peek_addr()) {
+                        let mut watch_addrs: Vec<String> = app
+                            .base_plane_addrs()
+                            .into_iter()
+                            .chain(app.active_peek_addr())
+                            .chain(app.hovered_addr.clone())
+                            .collect();
+                        if let Some(f_node) = app
+                            .focused_addr
+                            .as_deref()
+                            .and_then(|a| app.nodes.iter().find(|n| n.address == a))
+                        {
+                            for (_, sat) in app.related_cluster_nodes(f_node) {
+                                watch_addrs.push(sat.address);
+                            }
+                        }
+                        for addr in watch_addrs {
                             let next_rev = frames_map.get(&addr).map(|f| f.rev).unwrap_or(0);
                             let prev_rev = app.vt_frames.get(&addr).map(|f| f.rev).unwrap_or(0);
                             if next_rev != prev_rev {
@@ -293,6 +341,18 @@ impl FoveaApp {
         .detach();
     }
 
+    pub(super) fn persist_state(&self) {
+        save_persisted_state(&FoveaPersistedState {
+            panel_w: self.panel_w,
+            panel_h: self.panel_h,
+            font_family: Some(self.mono_font_family.to_string()),
+            ui_font_px: self.ui_font_px,
+            term_font_px: self.term_font_px,
+            fullscreen_max_cols: self.fullscreen_max_cols,
+            show_terrain: self.show_terrain,
+        });
+    }
+
     pub(super) fn desired_terminal_grid(&self) -> (u16, u16) {
         let w = (self.panel_w - 24.0).max(240.0);
         let h = (self.panel_h - 170.0).max(160.0);
@@ -307,28 +367,36 @@ impl FoveaApp {
             .set_target(self.focused_addr.clone(), cols, rows);
 
         let mut observers: Vec<String> = Vec::new();
-        for a in self.base_plane_addrs() {
-            if self.focused_addr.as_deref() != Some(a.as_str())
-                && !a.starts_with("tab:")
-                && !observers.contains(&a)
+        let mut push_obs = |addr: String| {
+            if self.focused_addr.as_deref() != Some(addr.as_str())
+                && !addr.starts_with("tab:")
+                && !observers.contains(&addr)
             {
-                observers.push(a);
+                observers.push(addr);
             }
+        };
+        for a in self.base_plane_addrs() {
+            push_obs(a);
         }
-        if let Some(peek) = self.active_peek_addr()
-            && self.focused_addr.as_deref() != Some(peek.as_str())
-            && !peek.starts_with("tab:")
-            && !observers.contains(&peek)
-        {
-            observers.push(peek);
+        if let Some(peek) = self.active_peek_addr() {
+            push_obs(peek);
         }
         if self.peek_t > 0.05
             && let Some(prev) = self.last_peek_addr.as_ref()
-            && self.focused_addr.as_deref() != Some(prev.as_str())
-            && !prev.starts_with("tab:")
-            && !observers.contains(prev)
         {
-            observers.push(prev.clone());
+            push_obs(prev.clone());
+        }
+        if let Some(hov) = self.hovered_addr.as_ref() {
+            push_obs(hov.clone());
+        }
+        if let Some(f_node) = self
+            .focused_addr
+            .as_deref()
+            .and_then(|a| self.nodes.iter().find(|n| n.address == a))
+        {
+            for (_, sat) in self.related_cluster_nodes(f_node) {
+                push_obs(sat.address);
+            }
         }
         self.live_terminal.set_observers(observers);
     }

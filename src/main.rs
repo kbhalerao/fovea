@@ -4,6 +4,7 @@ mod carousel;
 mod chrome_bridge;
 mod fonts;
 mod herdr;
+mod icons;
 mod slash;
 mod state;
 mod vt;
@@ -27,8 +28,8 @@ fn main() {
                 KeyBinding::new("alt-f", ToggleCurtain, Some("Fovea")),
                 KeyBinding::new("alt-enter", ToggleCurtain, Some("Fovea")),
                 KeyBinding::new("alt-c", ToggleShowTabs, Some("Fovea")),
-                KeyBinding::new("alt-x", CloseFocusedTab, Some("Fovea")),
-                KeyBinding::new("alt-w", SimulateWaiting, Some("Fovea")),
+                KeyBinding::new("alt-shift-x", CloseFocusedTab, Some("Fovea")),
+                KeyBinding::new("alt-shift-w", SimulateWaiting, Some("Fovea")),
                 KeyBinding::new("alt-r", RefreshFleet, Some("Fovea")),
                 KeyBinding::new("alt-escape", EscapeAction, Some("Fovea")),
                 KeyBinding::new("alt-1", SelectRelated1, Some("Fovea")),
@@ -46,8 +47,10 @@ fn main() {
                 KeyBinding::new("alt-a", ToggleAutoBring, Some("Fovea")),
                 KeyBinding::new("alt-t", ToggleTrm, Some("Fovea")),
                 KeyBinding::new("alt-g", ToggleQuickFind, Some("Fovea")),
-                KeyBinding::new("ctrl-p", ToggleQuickFind, Some("Fovea")),
                 KeyBinding::new("alt-i", TogglePinFocused, Some("Fovea")),
+                KeyBinding::new("alt-shift-i", UnpinAll, Some("Fovea")),
+                KeyBinding::new("alt-d", ToggleDock, Some("Fovea")),
+                KeyBinding::new("alt-,", ToggleSettings, Some("Fovea")),
             ]);
 
             let target_display = cx.primary_display().or_else(|| {

@@ -15,6 +15,32 @@ use gpui::{
     SharedString, TextAlign, TextRun, UnderlineStyle, Window, fill, point, px, rgb, size,
 };
 
+pub(crate) fn fit_vt_cell_layout(
+    bounds_w: f32,
+    cols: usize,
+    preferred_px: f32,
+    min_px: f32,
+    mono_family: SharedString,
+    window: &mut Window,
+) -> (f32, f32, f32, Font) {
+    let base_font = crate::fonts::terminal_mono_font(mono_family);
+    let (mut cell_w, mut cell_h) = crate::fonts::measure_mono_cell(window, &base_font, preferred_px);
+    let mut font_size = preferred_px;
+    let usable_w = (bounds_w - 20.0).max(80.0);
+    let needed_w = cols.max(40) as f32 * cell_w;
+    if needed_w > usable_w && preferred_px > min_px {
+        let scaled = (preferred_px * (usable_w / needed_w)).clamp(min_px, preferred_px);
+        if (scaled - preferred_px).abs() > 0.25 {
+            font_size = scaled;
+            let (nw, nh) = crate::fonts::measure_mono_cell(window, &base_font, font_size);
+            cell_w = nw;
+            cell_h = nh;
+        }
+    }
+    (font_size, cell_w, cell_h, base_font)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_vt_frame(
     bounds: Bounds<Pixels>,
     frame_opt: Option<&VtFrame>,
@@ -24,6 +50,7 @@ pub(crate) fn paint_vt_frame(
     cell_h: f32,
     base_font: &Font,
     selection: Option<((usize, usize), (usize, usize))>,
+    bottom_anchor: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -55,9 +82,27 @@ pub(crate) fn paint_vt_frame(
         return;
     };
 
+    let start_row = if bottom_anchor {
+        let visible_rows = ((max_bottom - origin_y) / cell_h.max(1.0))
+            .floor()
+            .max(1.0) as usize;
+        let last_nonempty = frame
+            .lines
+            .iter()
+            .rposition(|row| row.plain_cells.iter().any(|c| !c.trim().is_empty()))
+            .unwrap_or(0);
+        let last_active = last_nonempty
+            .max(frame.cursor.0 as usize)
+            .min(frame.lines.len().saturating_sub(1));
+        (last_active + 1).saturating_sub(visible_rows)
+    } else {
+        0
+    };
+
     let sel_bg = Hsla::from(rgb(0x3e4451)).alpha(0.78);
-    for (r_idx, vt_row) in frame.lines.iter().enumerate() {
-        let row_y = origin_y + r_idx as f32 * cell_h;
+    for (r_idx, vt_row) in frame.lines.iter().enumerate().skip(start_row) {
+        let vis_row = r_idx - start_row;
+        let row_y = origin_y + vis_row as f32 * cell_h;
         if row_y > max_bottom - 2.0 {
             break;
         }
@@ -138,16 +183,19 @@ pub(crate) fn paint_vt_frame(
 
     if frame.cursor_visible && frame.scrollback_offset == 0 {
         let (cr, cc) = frame.cursor;
-        let cx_px = origin_x + cc as f32 * cell_w;
-        let cy_px = origin_y + cr as f32 * cell_h;
-        if cy_px + cell_h <= max_bottom + 2.0 {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(cx_px), px(cy_px + 2.0)),
-                    size(px(2.5), px(cell_h - 4.0)),
-                ),
-                Hsla::from(rgb(0x61afef)).alpha(0.95),
-            ));
+        if (cr as usize) >= start_row {
+            let vis_cr = (cr as usize) - start_row;
+            let cx_px = origin_x + cc as f32 * cell_w;
+            let cy_px = origin_y + vis_cr as f32 * cell_h;
+            if cy_px + cell_h <= max_bottom + 2.0 {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(cx_px), px(cy_px + 2.0)),
+                        size(px(2.5), px(cell_h - 4.0)),
+                    ),
+                    Hsla::from(rgb(0x61afef)).alpha(0.95),
+                ));
+            }
         }
     }
 }
@@ -719,7 +767,7 @@ impl LiveTerminalHandle {
             }
             if !clean.contains(&a) {
                 clean.push(a);
-                if clean.len() >= 4 {
+                if clean.len() >= 8 {
                     break;
                 }
             }

@@ -8,11 +8,12 @@ use gpui::{
 
 use crate::{
     carousel::{
-        Camera, CarouselNode, EffectiveStatus, FocusMode, ResizeEdge, Vec3, bilerp_quad,
-        compute_equal_plane_rects, lerp_f32, lerp_pt, lerp_rect,
+        Camera, CarouselNode, EffectiveStatus, FocusMode, NodeOrigin, ResizeEdge, Vec3,
+        bilerp_quad, compute_equal_plane_rects, golden_rect_fit, lerp_f32, lerp_pt, lerp_rect,
     },
-    chrome_bridge::{ChromeTab, match_related_tabs},
-    state::save_persisted_state,
+    chrome_bridge::{ChromeTab, match_related_tabs, truncate_chars},
+    icons::render_node_badge,
+    vt::{fit_vt_cell_layout, paint_vt_frame},
     widgets::{cockpit_btn, corner_grip, resize_strip},
 };
 
@@ -51,7 +52,6 @@ impl Render for FoveaApp {
         let overview_t = self.overview_t;
         let curtain_t = self.curtain_t;
         let tau = self.focus_mode.threshold();
-        let focus_accent = self.focus_mode.accent();
 
         let above_tau_count = self
             .nodes
@@ -154,16 +154,21 @@ impl Render for FoveaApp {
         let skip_3d_copy = skip_3d_addrs.clone();
         let canvas_nodes = draw_nodes.clone();
 
+        let show_terrain = self.show_terrain;
+        let ui_px = self.ui_font_px;
+        let sm_px = (ui_px - 1.5).max(11.0);
+        let bezel_h = (ui_px + 20.0).max(34.0);
+
         // Coplanar Fovea size & position: smoothly expands to Full-Screen Tiled when curtain drops
-        let base_w = self.panel_w.clamp(360.0, (w - 80.0).max(400.0));
-        let base_h = self.panel_h.clamp(260.0, (h - 110.0).max(300.0));
+        let base_w = self.panel_w.clamp(420.0, (w - 80.0).max(420.0));
+        let base_h = self.panel_h.clamp(260.0, (h - 130.0).max(300.0));
         let curtain_w = (w - 36.0).max(520.0);
-        let curtain_h = (h - 96.0).max(380.0);
+        let curtain_h = (h - 60.0 - bezel_h).max(380.0);
 
         let panel_w = lerp_f32(base_w, curtain_w, curtain_t);
         let panel_h = lerp_f32(base_h, curtain_h, curtain_t);
         let panel_left = w * 0.5 - panel_w * 0.5;
-        let panel_top = lerp_f32(h * 0.50 - panel_h * 0.5, 52.0, curtain_t);
+        let panel_top = lerp_f32((h - bezel_h) * 0.50 - panel_h * 0.5, 52.0, curtain_t);
         let center_card_alpha = (1.0 - overview_t * 2.5).clamp(0.0, 1.0);
 
         let focus_theta = focused_node.as_ref().map(|n| n.theta).unwrap_or(0.0);
@@ -179,10 +184,12 @@ impl Render for FoveaApp {
             && (curtain_t <= 0.01 || curtain_t >= 0.99)
             && focus_theta.abs() < 0.05
             && overview_t <= 0.01
+            && !self.dock_pointer_inside
             && self.dock_hover_addr.is_none()
             && self.peek_t <= 0.01
             && !self.trm_open
-            && !self.quick_find_open;
+            && !self.quick_find_open
+            && !self.settings_open;
 
         let mut root = div()
             .id("fovea-root")
@@ -209,6 +216,9 @@ impl Render for FoveaApp {
             .on_action(cx.listener(Self::on_toggle_trm))
             .on_action(cx.listener(Self::on_toggle_quick_find))
             .on_action(cx.listener(Self::on_toggle_pin_focused))
+            .on_action(cx.listener(Self::on_toggle_settings))
+            .on_action(cx.listener(Self::on_toggle_dock))
+            .on_action(cx.listener(Self::on_unpin_all))
             .on_action(cx.listener(Self::on_select_related_1))
             .on_action(cx.listener(Self::on_select_related_2))
             .on_action(cx.listener(Self::on_select_related_3))
@@ -244,11 +254,12 @@ impl Render for FoveaApp {
                     cx.notify();
                     return;
                 }
-                if this.dock_hover_addr.is_none() {
+                if !this.dock_pointer_inside && this.dock_hover_addr.is_none() {
                     let hit = this.hit_test(ev.position);
                     if hit != this.hovered_addr {
                         this.hovered_addr = hit;
                         this.recompute_carousel_targets();
+                        this.sync_live_screen_target();
                         cx.notify();
                     }
                 }
@@ -257,11 +268,7 @@ impl Render for FoveaApp {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
                     if this.resize_drag.take().is_some() {
-                        save_persisted_state(
-                            this.panel_w,
-                            this.panel_h,
-                            Some(this.mono_font_family.as_ref()),
-                        );
+                        this.persist_state();
                     }
                     if this.selecting_mouse {
                         this.selecting_mouse = false;
@@ -273,11 +280,7 @@ impl Render for FoveaApp {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
                     if this.resize_drag.take().is_some() {
-                        save_persisted_state(
-                            this.panel_w,
-                            this.panel_h,
-                            Some(this.mono_font_family.as_ref()),
-                        );
+                        this.persist_state();
                     }
                     if this.selecting_mouse {
                         this.selecting_mouse = false;
@@ -315,25 +318,28 @@ impl Render for FoveaApp {
                             Default::default(),
                         ));
 
-                        // Fade landscape contours smoothly out during Overview zoom
+                        // Fade shaded terrain surface smoothly out during Overview zoom
                         let landscape_alpha = 1.0 - overview_t * 0.85;
-                        if landscape_alpha > 0.04 {
-                            // 12 receding topographic contour ridges
+                        if show_terrain && landscape_alpha > 0.04 {
+                            // 12 layered shaded dark undulating terrain ribbons (back-to-front)
                             for row in 0..12 {
                                 let t = row as f32 / 11.0;
-                                let z = 280.0 + t * 1120.0;
-                                let mut b = PathBuilder::stroke(px(1.1));
+                                // Back-to-front so nearer ribbons naturally occlude farther troughs
+                                let z = 1460.0 - t * 1200.0;
+                                let mut crest_pts: Vec<Point<Pixels>> = Vec::with_capacity(46);
+                                let mut crest = PathBuilder::stroke(px(1.0));
                                 let mut any_wait_near = false;
                                 let mut started = false;
 
-                                for step in 0..=36 {
-                                    let u = step as f32 / 36.0;
-                                    let x = (u - 0.5) * 2900.0;
-                                    let mut y = ((x * 0.0045 + t * 3.0).sin()) * 7.0;
+                                for step in 0..=44 {
+                                    let u = step as f32 / 44.0;
+                                    let x = (u - 0.5) * 3100.0;
+                                    let mut y = ((x * 0.0028 + (1.0 - t) * 2.4).sin()) * 11.0
+                                        + ((x * 0.0014 - t * 1.6).cos()) * 7.0;
 
                                     for (pk, amp, is_wait) in &peaks {
                                         let d2 = (x - pk.x).powi(2) + (z - pk.z).powi(2);
-                                        let contrib = amp * (-d2 / (180.0 * 180.0)).exp();
+                                        let contrib = amp * (-d2 / (220.0 * 220.0)).exp();
                                         y += contrib;
                                         if *is_wait && contrib > 14.0 {
                                             any_wait_near = true;
@@ -342,50 +348,47 @@ impl Render for FoveaApp {
 
                                     if let Some(pt) = cam.project(Vec3::new(x, y, z)) {
                                         let p = point(px(pt.x), px(pt.y));
+                                        crest_pts.push(p);
                                         if !started {
-                                            b.move_to(p);
+                                            crest.move_to(p);
                                             started = true;
                                         } else {
-                                            b.line_to(p);
+                                            crest.line_to(p);
                                         }
                                     }
                                 }
 
-                                if started && let Ok(path) = b.build() {
-                                    let base: Hsla = if any_wait_near {
-                                        rgb(0xfab387).into()
-                                    } else {
-                                        rgb(0x3b4d70).into()
-                                    };
-                                    let alpha = (0.34 * (1.0 - t * 0.68)) * landscape_alpha;
-                                    window.paint_path(path, base.alpha(alpha));
-                                }
-                            }
-
-                            // 3 virtual circular floor rails centered at (0, 0, RING_CENTER_Z)
-                            for (ring_r, color, width, alpha) in [
-                                (500.0, Hsla::from(rgb(0xfab387)), 1.4, 0.28),
-                                (565.0, focus_accent, 2.0, 0.45),
-                                (615.0, Hsla::from(rgb(0x585b70)), 1.1, 0.16),
-                            ] {
-                                let mut b = PathBuilder::stroke(px(width));
-                                let mut started = false;
-                                for step in 0..=40 {
-                                    let th = -std::f32::consts::PI
-                                        + (step as f32 / 40.0) * std::f32::consts::TAU;
-                                    let world = Camera::world_pos_on_cylinder(th, ring_r, 0.0);
-                                    if let Some(pt) = cam.project(world) {
-                                        let p = point(px(pt.x), px(pt.y));
-                                        if !started {
-                                            b.move_to(p);
-                                            started = true;
+                                if crest_pts.len() >= 2 {
+                                    let mut poly_pts = crest_pts;
+                                    poly_pts.push(point(px(w + 40.0), px(h + 40.0)));
+                                    poly_pts.push(point(px(-40.0), px(h + 40.0)));
+                                    let mut shade = PathBuilder::fill();
+                                    shade.add_polygon(&poly_pts, true);
+                                    if let Ok(path) = shade.build() {
+                                        let shade_col: Hsla = if any_wait_near {
+                                            rgb(0x16141a).into()
                                         } else {
-                                            b.line_to(p);
-                                        }
+                                            // Farther ribbons slightly lighter blue-slate, deepening near viewer
+                                            let r = lerp_f32(15.0, 7.0, t) as u32;
+                                            let g = lerp_f32(23.0, 10.0, t) as u32;
+                                            let b = lerp_f32(38.0, 17.0, t) as u32;
+                                            rgb((r << 16) | (g << 8) | b).into()
+                                        };
+                                        window.paint_path(
+                                            path,
+                                            shade_col.alpha((0.92 * landscape_alpha).clamp(0.0, 0.96)),
+                                        );
                                     }
-                                }
-                                if started && let Ok(path) = b.build() {
-                                    window.paint_path(path, color.alpha(alpha * landscape_alpha));
+                                    if started && let Ok(path) = crest.build() {
+                                        let edge_col: Hsla = if any_wait_near {
+                                            rgb(0xfab387).into()
+                                        } else {
+                                            rgb(0x475c82).into()
+                                        };
+                                        let crest_alpha =
+                                            (0.09 + 0.06 * (1.0 - t)) * landscape_alpha;
+                                        window.paint_path(path, edge_col.alpha(crest_alpha));
+                                    }
                                 }
                             }
                         }
@@ -407,7 +410,6 @@ impl Render for FoveaApp {
                                 point(px(q[3].x), px(q[3].y)),
                             ];
 
-                            let status = node.effective_status();
                             let accent = node.accent_color();
                             let is_hovered =
                                 hovered_addr_copy.as_deref() == Some(node.address.as_str());
@@ -475,39 +477,11 @@ impl Render for FoveaApp {
                                 window.paint_path(path, accent.alpha(glow_alpha));
                             }
 
-                            // 4. Perspective-projected miniature content lines so you recognize windows at an angle
-                            let hash = node
-                                .address
-                                .bytes()
-                                .fold(17u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
-                            for line_ix in 0..3 {
-                                let v = 0.28 + line_ix as f32 * 0.16;
-                                let len = 0.35 + (((hash >> (line_ix * 3)) & 7) as f32 / 7.0) * 0.48;
-                                let p0 = bilerp_quad(&q, 0.10, v);
-                                let p1 = bilerp_quad(&q, (0.10 + len).min(0.88), v);
-                                let mut lb = PathBuilder::stroke(px(1.6));
-                                lb.move_to(point(px(p0.x), px(p0.y)));
-                                lb.line_to(point(px(p1.x), px(p1.y)));
-                                if let Ok(path) = lb.build() {
-                                    let line_color: Hsla = if line_ix == 2 && status == EffectiveStatus::Waiting {
-                                        accent
-                                    } else {
-                                        rgb(0x6c7086).into()
-                                    };
-                                    let line_alpha = if is_hovered || is_next {
-                                        op * 0.72
-                                    } else {
-                                        op * lerp_f32(0.45, 0.72, overview_t)
-                                    };
-                                    window.paint_path(path, line_color.alpha(line_alpha));
-                                }
-                            }
-
-                            // 5. Crisp border stroke
+                            // 4. Crisp minimal border stroke
                             let mut border = PathBuilder::stroke(px(if is_hovered {
-                                2.6
+                                2.4
                             } else if is_next {
-                                1.9
+                                1.6
                             } else {
                                 1.0
                             }));
@@ -590,9 +564,16 @@ impl Render for FoveaApp {
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(rgb(0xa6adc8))
-                                    .child(format!("{} · {}", node.kind_badge().0, node.workspace)),
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(render_node_badge(node, 13.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0xa6adc8))
+                                            .child(node.workspace.clone()),
+                                    ),
                             )
                             .child(
                                 div()
@@ -602,24 +583,102 @@ impl Render for FoveaApp {
                             ),
                     );
                 } else if is_hovered {
-                    // Raised hover wing card positioned cleanly outside `[fovea_x0, fovea_x1]`
-                    let (kind_tag, kind_col) = node.kind_badge();
+                    // Lifted hover card with live VT100 content in golden-ratio proportions outside `[fovea_x0, fovea_x1]`
                     let st = node.effective_status();
-                    let card_w = 256.0_f32;
-                    let left_space = fovea_x0 - if self.dock_open { 268.0 } else { 14.0 };
+                    let (card_w, card_h) = golden_rect_fit(460.0, 290.0);
+                    let dock_edge = if self.dock_open { 296.0 } else { 14.0 };
+                    let left_space = fovea_x0 - dock_edge;
                     let right_space = (w - 14.0) - fovea_x1;
-                    let card_x = if top_mid.x < w * 0.5 && left_space >= 180.0 {
-                        let lo = if self.dock_open { 268.0 } else { 14.0 };
+                    let card_x = if top_mid.x < w * 0.5 && left_space >= 240.0 {
+                        let lo = dock_edge;
                         let hi = (fovea_x0 - card_w - 12.0).max(lo);
                         (top_mid.x - card_w * 0.5).clamp(lo, hi)
-                    } else if right_space >= 180.0 {
+                    } else if right_space >= 240.0 {
                         let lo = fovea_x1 + 12.0;
                         let hi = (w - card_w - 14.0).max(lo);
                         (top_mid.x - card_w * 0.5).clamp(lo, hi)
                     } else {
                         (top_mid.x - card_w * 0.5).clamp(14.0, (w - card_w - 14.0).max(14.0))
                     };
-                    let card_y = (top_mid.y - 82.0).clamp(52.0, (h - 140.0).max(52.0));
+                    let card_y = (top_mid.y - card_h * 0.42).clamp(54.0, (h - card_h - bezel_h - 14.0).max(54.0));
+                    let preview_body: gpui::AnyElement = match &node.origin {
+                        NodeOrigin::Chrome(tab) => div()
+                            .flex_1()
+                            .p_3()
+                            .bg(rgb(0x0b0e16))
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_size(px(sm_px))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xcdd6f4))
+                                    .overflow_hidden()
+                                    .child(if tab.title.is_empty() {
+                                        tab.url.clone()
+                                    } else {
+                                        tab.title.clone()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .font_family(self.mono_font_family.clone())
+                                    .text_size(px((sm_px - 1.0).max(11.0)))
+                                    .text_color(rgb(0x94e2d5))
+                                    .overflow_hidden()
+                                    .child(truncate_chars(&tab.url, 64)),
+                            )
+                            .into_any_element(),
+                        NodeOrigin::Herdr => {
+                            let frame_opt = self.vt_frames.get(&node.address).cloned();
+                            let frame_cols = frame_opt
+                                .as_ref()
+                                .and_then(|f| f.lines.first())
+                                .map(|r| r.plain_cells.len())
+                                .unwrap_or(120);
+                            let fallback_msg: SharedString =
+                                format!("Attaching live stream {}…", node.address).into();
+                            let mono_family = self.mono_font_family.clone();
+                            let preview_font_px = 11.5_f32;
+                            div()
+                                .flex_1()
+                                .bg(rgb(0x13161b))
+                                .overflow_hidden()
+                                .child(
+                                    canvas(
+                                        move |bounds, window, _cx| {
+                                            fit_vt_cell_layout(
+                                                f32::from(bounds.size.width),
+                                                frame_cols,
+                                                preview_font_px,
+                                                8.0,
+                                                mono_family.clone(),
+                                                window,
+                                            )
+                                        },
+                                        move |bounds, (font_size, cell_w, cell_h, base_font), window, cx| {
+                                            paint_vt_frame(
+                                                bounds,
+                                                frame_opt.as_ref(),
+                                                &fallback_msg,
+                                                font_size,
+                                                cell_w,
+                                                cell_h,
+                                                &base_font,
+                                                None,
+                                                true,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )
+                                    .size_full(),
+                                )
+                                .into_any_element()
+                        }
+                    };
 
                     root = root.child(
                         div()
@@ -627,69 +686,65 @@ impl Render for FoveaApp {
                             .left(px(card_x))
                             .top(px(card_y))
                             .w(px(card_w))
-                            .p_2p5()
-                            .rounded_lg()
+                            .h(px(card_h))
+                            .rounded_xl()
                             .bg(rgb(0x111726))
                             .border_1()
                             .border_color(rgb(0x61afef))
+                            .shadow_lg()
+                            .overflow_hidden()
                             .flex()
                             .flex_col()
-                            .gap_1()
                             .child(
                                 div()
+                                    .px_3()
+                                    .py_2()
+                                    .bg(rgb(0x161d2e))
+                                    .border_b_1()
+                                    .border_color(rgb(0x283044))
                                     .flex()
                                     .justify_between()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap_2()
                                     .child(
                                         div()
+                                            .flex_1()
                                             .flex()
                                             .items_center()
                                             .gap_1p5()
+                                            .overflow_hidden()
                                             .child(div().size_2().rounded_full().bg(st.color()))
+                                            .child(render_node_badge(node, 15.0))
                                             .child(
                                                 div()
-                                                    .px_1()
-                                                    .rounded_sm()
-                                                    .bg(rgb(0x1c2130))
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(kind_col)
-                                                    .child(kind_tag),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
+                                                    .text_size(px(sm_px))
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(rgb(0xffffff))
+                                                    .overflow_hidden()
                                                     .child(node.label.clone()),
                                             ),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(px((sm_px - 1.0).max(11.0)))
                                             .text_color(rgb(0x89b4fa))
-                                            .child(node.address.clone()),
+                                            .child(format!("{} · {}", node.address, st.label())),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0xa6adc8))
-                                    .overflow_hidden()
-                                    .child(format!("{} · {}", st.label(), node.workspace)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x7f849c))
-                                    .child("Click to open in Fovea"),
-                            ),
+                            .child(preview_body),
                     );
                 } else if op > 0.36 || node.queue_pos == Some(1) {
-                    // Sleek header badge on prominent circular ring planes
-                    let (kind_tag, kind_col) = node.kind_badge();
-                    let tag_w = width_px.clamp(110.0, 195.0);
+                    // Corner-fanned card badge positioned at the outer top corner of prominent ring planes
+                    let tag_w = width_px.clamp(124.0, 210.0);
+                    let is_left_wing = top_mid.x < w * 0.5;
+                    let corner_x = if is_left_wing {
+                        q[0].x
+                    } else {
+                        q[1].x - tag_w
+                    }
+                    .clamp(8.0, (w - tag_w - 8.0).max(8.0));
+                    let corner_y = (if is_left_wing { q[0].y } else { q[1].y } - 10.0)
+                        .clamp(48.0, (h - bezel_h - 32.0).max(48.0));
                     let tag_text = if let Some(qpos) = node.queue_pos
                         && qpos <= 3
                     {
@@ -700,8 +755,8 @@ impl Render for FoveaApp {
                     root = root.child(
                         div()
                             .absolute()
-                            .left(px((top_mid.x - tag_w * 0.5).clamp(8.0, w - tag_w - 8.0)))
-                            .top(px((top_mid.y - 22.0).max(48.0)))
+                            .left(px(corner_x))
+                            .top(px(corner_y))
                             .w(px(tag_w))
                             .px_2()
                             .py_0p5()
@@ -714,20 +769,11 @@ impl Render for FoveaApp {
                             .items_center()
                             .gap_1p5()
                             .child(div().size_1p5().rounded_full().bg(accent))
-                            .child(
-                                div()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .bg(rgb(0x1b2234))
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(kind_col)
-                                    .child(kind_tag),
-                            )
+                            .child(render_node_badge(node, 13.0))
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_xs()
+                                    .text_size(px((ui_px - 2.5).max(11.0)))
                                     .text_color(rgb(0xcdd6f4))
                                     .overflow_hidden()
                                     .child(tag_text),
@@ -757,7 +803,7 @@ impl Render for FoveaApp {
                     .py_0p5()
                     .rounded_sm()
                     .cursor_pointer()
-                    .text_xs()
+                    .text_size(px(sm_px))
                     .bg(if active { accent.alpha(0.22) } else { Hsla::transparent_black() })
                     .text_color(if active { accent } else { rgb(0x7f849c).into() })
                     .hover(|s| s.text_color(rgb(0xcdd6f4)))
@@ -786,13 +832,13 @@ impl Render for FoveaApp {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(px(ui_px))
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(rgb(0x89b4fa))
                             .child("FOVEA"),
                     )
                     .child(focus_pill)
-                    .child(div().text_xs().text_color(rgb(0xa6adc8)).child(format!(
+                    .child(div().text_size(px(sm_px)).text_color(rgb(0xa6adc8)).child(format!(
                         "{} above τ · {} live · {} · {} wait · {} work",
                         above_tau_count,
                         self.nodes.len(),
@@ -816,7 +862,7 @@ impl Render for FoveaApp {
                                 rgb(0x313244)
                             })
                             .cursor_pointer()
-                            .text_xs()
+                            .text_size(px(sm_px))
                             .text_color(if chrome_connected {
                                 rgb(0x94e2d5)
                             } else {
@@ -867,13 +913,13 @@ impl Render for FoveaApp {
                                 .child(div().size_2().rounded_full().bg(dot_col))
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(sm_px))
                                         .text_color(rgb(0x9399b2))
-                                        .child("Incoming Left:"),
+                                        .child("Next:"),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(sm_px))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(rgb(0xcdd6f4))
                                         .child(format!("{} ({})", next.label, next.address)),
@@ -883,11 +929,12 @@ impl Render for FoveaApp {
                     .child(cockpit_btn(
                         "hud-curtain",
                         if self.curtain_down {
-                            "Pull Back Curtain (Alt+F)"
+                            "Exit Fullscreen (Alt+F)"
                         } else {
-                            "Full-Screen Curtain (Alt+F)"
+                            "Fullscreen (Alt+F)"
                         },
                         self.curtain_down,
+                        sm_px,
                         cx.listener(|this, _, _, cx| {
                             this.curtain_down = !this.curtain_down;
                             if this.curtain_down {
@@ -901,15 +948,30 @@ impl Render for FoveaApp {
                         if self.overview_mode {
                             "Return to Fovea (Alt+O)"
                         } else {
-                            "Overview Grid (Alt+O)"
+                            "Overview (Alt+O)"
                         },
                         self.overview_mode,
+                        sm_px,
                         cx.listener(|this, _, _, cx| {
                             this.overview_mode = !this.overview_mode;
                             if this.overview_mode {
                                 this.curtain_down = false;
                             }
                             this.recompute_carousel_targets();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(cockpit_btn(
+                        "hud-settings",
+                        "⚙ Settings (Alt+,)",
+                        self.settings_open,
+                        sm_px,
+                        cx.listener(|this, _, _, cx| {
+                            this.settings_open = !this.settings_open;
+                            if this.settings_open {
+                                this.quick_find_open = false;
+                                this.trm_open = false;
+                            }
                             cx.notify();
                         }),
                     )),
@@ -926,13 +988,13 @@ impl Render for FoveaApp {
             );
         }
 
-        // Layer 2C: Resizable Coplanar Fovea Plane (1 card centered, or up to 4 pinned cards sharing space equally + side-by-side hover peek)
+        // Layer 2C: Resizable Coplanar Fovea Plane (1 card centered, or up to 4 pinned cards sharing space equally + right-sliding Fovea on left-dock hover)
         if card_alpha > 0.04 {
-            let dock_clear_x = lerp_f32(if self.dock_open { 268.0 } else { 18.0 }, 18.0, curtain_t);
+            let dock_clear_x = lerp_f32(if self.dock_open { 296.0 } else { 18.0 }, 18.0, curtain_t);
             let stage_x = dock_clear_x;
-            let stage_y = panel_top;
             let stage_w = (w - dock_clear_x - 20.0).max(520.0);
-            let stage_h = panel_h;
+            let multi_y = 56.0_f32;
+            let multi_h = (h - 68.0 - bezel_h).max(320.0);
 
             let multi_or_pinned = base_plane_addrs.len() > 1
                 || (!self.pinned_addrs.is_empty() && !base_plane_addrs.is_empty());
@@ -957,17 +1019,19 @@ impl Render for FoveaApp {
                 let rect0 = if let Some(ref pa) = peek_addr_active
                     && self.peek_t > 0.005
                 {
-                    let two = compute_equal_plane_rects(2, stage_x, stage_y, stage_w, stage_h);
-                    let interpolated0 = lerp_rect(primary_rect, two[0], self.peek_t);
-                    primary_rect = interpolated0;
+                    let pair = compute_equal_plane_rects(2, stage_x, multi_y, stage_w, multi_h);
+                    let left_slot = pair[0];
+                    let right_slot = pair[1];
+                    let slid_right = lerp_rect(primary_rect, right_slot, self.peek_t);
+                    primary_rect = slid_right;
                     if let Some(p_node) = self.nodes.iter().find(|n| &n.address == pa).cloned() {
                         let start_peek = (
-                            two[1].0 + 48.0,
-                            two[1].1 + 36.0,
-                            two[1].2 * 0.94,
-                            two[1].3 * 0.94,
+                            (left_slot.0 - 36.0).max(16.0),
+                            left_slot.1 + 20.0,
+                            left_slot.2 * 0.94,
+                            left_slot.3 * 0.94,
                         );
-                        let peek_rect = lerp_rect(start_peek, two[1], self.peek_t);
+                        let peek_rect = lerp_rect(start_peek, left_slot, self.peek_t);
                         plane_slots.push((
                             PlaneSlotKind::Secondary {
                                 node: p_node,
@@ -978,7 +1042,7 @@ impl Render for FoveaApp {
                             card_alpha * self.peek_t,
                         ));
                     }
-                    interpolated0
+                    slid_right
                 } else {
                     primary_rect
                 };
@@ -994,19 +1058,36 @@ impl Render for FoveaApp {
                 } else {
                     PlaneSlotKind::Focused(None)
                 };
-                plane_slots.insert(0, (kind0, rect0, card_alpha));
+                plane_slots.push((kind0, rect0, card_alpha));
             } else {
                 let n_base = base_plane_addrs.len();
                 let has_peek = peek_addr_active.is_some() && self.peek_t > 0.005 && n_base < 4;
-                let base_rects = compute_equal_plane_rects(n_base, stage_x, stage_y, stage_w, stage_h);
+                let base_rects =
+                    compute_equal_plane_rects(n_base, stage_x, multi_y, stage_w, multi_h);
                 let target_rects = if has_peek {
-                    compute_equal_plane_rects(n_base + 1, stage_x, stage_y, stage_w, stage_h)
+                    compute_equal_plane_rects(n_base + 1, stage_x, multi_y, stage_w, multi_h)
                 } else {
                     base_rects.clone()
                 };
+                if has_peek
+                    && let Some(pa) = peek_addr_active.as_ref()
+                    && let Some(p_node) = self.nodes.iter().find(|n| &n.address == pa).cloned()
+                {
+                    let dst = target_rects[0];
+                    let start_peek = ((dst.0 - 36.0).max(16.0), dst.1 + 20.0, dst.2 * 0.94, dst.3 * 0.94);
+                    plane_slots.push((
+                        PlaneSlotKind::Secondary {
+                            node: p_node,
+                            is_peek: true,
+                            is_pinned: false,
+                        },
+                        lerp_rect(start_peek, dst, self.peek_t),
+                        card_alpha * self.peek_t,
+                    ));
+                }
                 for (idx, addr) in base_plane_addrs.iter().enumerate() {
                     let r = if has_peek {
-                        lerp_rect(base_rects[idx], target_rects[idx], self.peek_t)
+                        lerp_rect(base_rects[idx], target_rects[idx + 1], self.peek_t)
                     } else {
                         base_rects[idx]
                     };
@@ -1027,27 +1108,13 @@ impl Render for FoveaApp {
                         plane_slots.push((kind, r, card_alpha));
                     }
                 }
-                if has_peek
-                    && let Some(pa) = peek_addr_active.as_ref()
-                    && let Some(p_node) = self.nodes.iter().find(|n| &n.address == pa).cloned()
-                {
-                    let dst = target_rects[n_base];
-                    let start_peek = (dst.0 + 42.0, dst.1 + 30.0, dst.2 * 0.94, dst.3 * 0.94);
-                    plane_slots.push((
-                        PlaneSlotKind::Secondary {
-                            node: p_node,
-                            is_peek: true,
-                            is_pinned: false,
-                        },
-                        lerp_rect(start_peek, dst, self.peek_t),
-                        card_alpha * self.peek_t,
-                    ));
-                }
             }
 
             let compact_font = plane_slots.len() >= 3;
             let show_single_resize =
                 curtain_t < 0.25 && !multi_or_pinned && self.peek_t < 0.05 && plane_slots.len() == 1;
+            let zen_fullscreen =
+                curtain_t > 0.5 && self.fullscreen_max_cols > 0 && base_plane_addrs.len() <= 1;
 
             for (kind, (sx, sy, sw, sh), slot_alpha) in plane_slots {
                 if slot_alpha <= 0.02 {
@@ -1055,6 +1122,7 @@ impl Render for FoveaApp {
                 }
                 match kind {
                     PlaneSlotKind::Focused(f_opt) => {
+                        let is_multi_pane = base_plane_addrs.len() > 1;
                         let mut card = div()
                             .absolute()
                             .left(px(sx))
@@ -1063,11 +1131,12 @@ impl Render for FoveaApp {
                             .h(px(sh))
                             .rounded_xl()
                             .bg(rgb(0x13161b))
-                            .border_1()
-                            .border_color(match f_opt.as_ref() {
-                                Some(_) if base_plane_addrs.len() > 1 => rgb(0x61afef).into(),
-                                Some(n) => n.accent_color().alpha(0.65),
-                                None => rgb(0x323844).into(),
+                            .when(is_multi_pane, |el| el.border_2().border_color(rgb(0x61afef)))
+                            .when(!is_multi_pane, |el| {
+                                el.border_1().border_color(match f_opt.as_ref() {
+                                    Some(n) => n.accent_color().alpha(0.65),
+                                    None => rgb(0x323844).into(),
+                                })
                             })
                             .shadow_lg()
                             .when(slot_alpha < 0.995, |el| el.opacity(slot_alpha))
@@ -1077,9 +1146,13 @@ impl Render for FoveaApp {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_mouse_move(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
-                                if this.dock_hover_addr.is_none() && this.hovered_addr.is_some() {
+                                if !this.dock_pointer_inside
+                                    && this.dock_hover_addr.is_none()
+                                    && this.hovered_addr.is_some()
+                                {
                                     this.hovered_addr = None;
                                     this.recompute_carousel_targets();
+                                    this.sync_live_screen_target();
                                     cx.notify();
                                 }
                             }))
@@ -1091,6 +1164,8 @@ impl Render for FoveaApp {
                                     chrome_connected,
                                     curtain_t,
                                     allow_vt_resize,
+                                    zen_fullscreen,
+                                    is_multi_pane,
                                     cx,
                                 ),
                                 None => self.render_empty_card(cx),
@@ -1145,7 +1220,7 @@ impl Render for FoveaApp {
                         let border_col: Hsla = if is_peek {
                             rgb(0x61afef).into()
                         } else if is_pinned {
-                            rgb(0xf9e2af).into()
+                            rgb(0x2d3548).into()
                         } else {
                             node.accent_color().alpha(0.55)
                         };
@@ -1168,9 +1243,13 @@ impl Render for FoveaApp {
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_mouse_move(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    if this.dock_hover_addr.is_none() && this.hovered_addr.is_some() {
+                                    if !this.dock_pointer_inside
+                                        && this.dock_hover_addr.is_none()
+                                        && this.hovered_addr.is_some()
+                                    {
                                         this.hovered_addr = None;
                                         this.recompute_carousel_targets();
+                                        this.sync_live_screen_target();
                                         cx.notify();
                                     }
                                 }))
@@ -1186,19 +1265,20 @@ impl Render for FoveaApp {
                 }
             }
 
-            // Orbiting Satellite Cluster: only when centered single-card Fovea without hover-peek
+            // Orbiting Satellite Cluster: golden-ratio live-preview cards filling open wing space without moving Fovea
             if !cluster_satellites.is_empty()
                 && curtain_t < 0.35
                 && overview_t < 0.15
                 && base_plane_addrs.len() <= 1
                 && self.peek_t < 0.08
+                && !self.dock_pointer_inside
             {
-                let sat_w = 248.0_f32;
-                let sat_h = 84.0_f32;
                 let sat_gap = 12.0_f32;
-                let dock_clear = if self.dock_open { 264.0 } else { 12.0 };
-                let left_fits = primary_rect.0 - sat_w - 16.0 >= dock_clear;
-                let right_fits = primary_rect.0 + primary_rect.2 + 16.0 + sat_w <= w - 12.0;
+                let dock_clear = if self.dock_open { 296.0 } else { 16.0 };
+                let left_wing_w = (primary_rect.0 - dock_clear - 28.0).max(0.0);
+                let right_wing_w = ((w - 16.0) - (primary_rect.0 + primary_rect.2 + 20.0)).max(0.0);
+                let left_fits = left_wing_w >= 240.0;
+                let right_fits = right_wing_w >= 240.0;
                 let sat_alpha = card_alpha * (1.0 - curtain_t * 2.5).clamp(0.0, 1.0);
 
                 if left_fits || right_fits {
@@ -1206,34 +1286,89 @@ impl Render for FoveaApp {
                     let mut right_sats = Vec::new();
                     for (idx, (rel, sat)) in cluster_satellites.into_iter().enumerate() {
                         let num = idx + 1;
-                        if left_fits && (!right_fits || idx % 2 == 0) {
-                            if left_sats.len() < 3 {
-                                left_sats.push((num, rel, sat));
-                            } else if right_fits {
+                        if right_fits && (!left_fits || right_wing_w >= left_wing_w || idx % 2 == 0)
+                        {
+                            if right_sats.len() < 3 {
                                 right_sats.push((num, rel, sat));
+                            } else if left_fits && left_sats.len() < 3 {
+                                left_sats.push((num, rel, sat));
                             }
-                        } else if right_fits && right_sats.len() < 3 {
-                            right_sats.push((num, rel, sat));
+                        } else if left_fits && left_sats.len() < 3 {
+                            left_sats.push((num, rel, sat));
                         }
                     }
 
-                    for (side_x, list) in [
-                        (primary_rect.0 - sat_w - 16.0, left_sats),
-                        (primary_rect.0 + primary_rect.2 + 16.0, right_sats),
+                    let avail_h = (h - 64.0 - bezel_h - 16.0).max(220.0);
+                    for (is_left, wing_w, list) in [
+                        (true, left_wing_w, left_sats),
+                        (false, right_wing_w, right_sats),
                     ] {
                         if list.is_empty() {
                             continue;
                         }
-                        let total_h =
-                            list.len() as f32 * sat_h + list.len().saturating_sub(1) as f32 * sat_gap;
+                        let k = list.len();
+                        let max_h_each = (avail_h - (k.saturating_sub(1) as f32) * sat_gap) / k as f32;
+                        let (sat_w, sat_h) = golden_rect_fit(wing_w.min(720.0), max_h_each);
+                        let side_x = if is_left {
+                            primary_rect.0 - sat_w - 18.0
+                        } else {
+                            primary_rect.0 + primary_rect.2 + 18.0
+                        };
+                        let total_h = k as f32 * sat_h + (k.saturating_sub(1) as f32) * sat_gap;
                         let start_y = (primary_rect.1 + primary_rect.3 * 0.5 - total_h * 0.5)
-                            .clamp(56.0, h - total_h - 48.0);
+                            .clamp(56.0, (h - total_h - bezel_h - 12.0).max(56.0));
                         for (i, (num, rel, sat)) in list.into_iter().enumerate() {
                             let sy = start_y + i as f32 * (sat_h + sat_gap);
                             let sat_addr = sat.address.clone();
                             let sat_accent = sat.accent_color();
-                            let (kind_tag, kind_col) = sat.kind_badge();
                             let sat_status = sat.effective_status();
+                            let sat_body: gpui::AnyElement = {
+                                let frame_opt = self.vt_frames.get(&sat.address).cloned();
+                                let frame_cols = frame_opt
+                                    .as_ref()
+                                    .and_then(|f| f.lines.first())
+                                    .map(|r| r.plain_cells.len())
+                                    .unwrap_or(120);
+                                let fallback_msg: SharedString =
+                                    format!("{} ({})", sat.workspace, sat.address).into();
+                                let mono_family = self.mono_font_family.clone();
+                                let sat_font_px = if sat_h >= 240.0 { 12.5 } else { 11.0 };
+                                div()
+                                    .flex_1()
+                                    .bg(rgb(0x13161b))
+                                    .overflow_hidden()
+                                    .child(
+                                        canvas(
+                                            move |bounds, window, _cx| {
+                                                fit_vt_cell_layout(
+                                                    f32::from(bounds.size.width),
+                                                    frame_cols,
+                                                    sat_font_px,
+                                                    8.0,
+                                                    mono_family.clone(),
+                                                    window,
+                                                )
+                                            },
+                                            move |bounds, (font_size, cell_w, cell_h, base_font), window, cx| {
+                                                paint_vt_frame(
+                                                    bounds,
+                                                    frame_opt.as_ref(),
+                                                    &fallback_msg,
+                                                    font_size,
+                                                    cell_w,
+                                                    cell_h,
+                                                    &base_font,
+                                                    None,
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        )
+                                        .size_full(),
+                                    )
+                                    .into_any_element()
+                            };
                             root = root.child(
                                 div()
                                     .id(SharedString::from(format!("sat-{sat_addr}")))
@@ -1242,38 +1377,44 @@ impl Render for FoveaApp {
                                     .top(px(sy))
                                     .w(px(sat_w))
                                     .h(px(sat_h))
-                                    .p_2p5()
-                                    .rounded_lg()
+                                    .rounded_xl()
                                     .bg(rgb(0x11151d))
                                     .border_1()
                                     .border_color(sat_accent.alpha(0.55))
                                     .opacity(sat_alpha)
+                                    .overflow_hidden()
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(0x19202e)).border_color(rgb(0x61afef)))
+                                    .hover(|s| s.border_color(rgb(0x61afef)))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.focus_session(sat_addr.clone(), cx);
                                     }))
                                     .flex()
                                     .flex_col()
-                                    .justify_between()
                                     .child(
                                         div()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .bg(rgb(0x151b29))
+                                            .border_b_1()
+                                            .border_color(rgb(0x232b3b))
                                             .flex()
                                             .justify_between()
                                             .items_center()
-                                            .gap_1()
+                                            .gap_1p5()
                                             .child(
                                                 div()
+                                                    .flex_1()
                                                     .flex()
                                                     .items_center()
                                                     .gap_1()
+                                                    .overflow_hidden()
                                                     .child(
                                                         div()
                                                             .px_1p5()
                                                             .rounded_sm()
                                                             .bg(rgb(0x253554))
-                                                            .text_xs()
+                                                            .text_size(px(sm_px))
                                                             .font_weight(FontWeight::BOLD)
                                                             .text_color(rgb(0xf9e2af))
                                                             .child(format!("Alt+{num}")),
@@ -1283,20 +1424,19 @@ impl Render for FoveaApp {
                                                             .px_1()
                                                             .rounded_sm()
                                                             .bg(rgb(0x1a2234))
-                                                            .text_xs()
+                                                            .text_size(px((sm_px - 1.0).max(11.0)))
                                                             .font_weight(FontWeight::BOLD)
                                                             .text_color(rgb(0x89b4fa))
                                                             .child(rel),
                                                     )
+                                                    .child(render_node_badge(&sat, 15.0))
                                                     .child(
                                                         div()
-                                                            .px_1()
-                                                            .rounded_sm()
-                                                            .bg(rgb(0x1a1e28))
-                                                            .text_xs()
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(kind_col)
-                                                            .child(kind_tag),
+                                                            .text_size(px(sm_px))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(0xd4dae6))
+                                                            .overflow_hidden()
+                                                            .child(format!("{} ({})", sat.label, sat.address)),
                                                     ),
                                             )
                                             .child(
@@ -1312,27 +1452,13 @@ impl Render for FoveaApp {
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_xs()
+                                                            .text_size(px((sm_px - 1.0).max(11.0)))
                                                             .text_color(sat_status.color())
                                                             .child(sat_status.label()),
                                                     ),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xd4dae6))
-                                            .overflow_hidden()
-                                            .child(format!("{} ({})", sat.label, sat.address)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(0x7f849c))
-                                            .overflow_hidden()
-                                            .child(sat.workspace),
-                                    ),
+                                    .child(sat_body),
                             );
                         }
                     }
@@ -1351,7 +1477,6 @@ impl Render for FoveaApp {
                     for (idx, (rel, sat)) in cluster_satellites.into_iter().enumerate() {
                         let num = idx + 1;
                         let sat_addr = sat.address.clone();
-                        let (kind_tag, kind_col) = sat.kind_badge();
                         let sat_status = sat.effective_status();
                         strip = strip.child(
                             div()
@@ -1375,28 +1500,22 @@ impl Render for FoveaApp {
                                         .px_1()
                                         .rounded_sm()
                                         .bg(rgb(0x253554))
-                                        .text_xs()
+                                        .text_size(px(sm_px))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(0xf9e2af))
                                         .child(format!("Alt+{num}")),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(sm_px))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(0x89b4fa))
                                         .child(rel),
                                 )
+                                .child(render_node_badge(&sat, 13.0))
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(kind_col)
-                                        .child(kind_tag),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
+                                        .text_size(px(sm_px))
                                         .text_color(rgb(0xd4dae6))
                                         .child(format!("{} ({})", sat.label, sat.address)),
                                 ),
@@ -1409,39 +1528,380 @@ impl Render for FoveaApp {
 
         // Layer 2C.5: Left-side Card & Window Index Rail
         if curtain_t < 0.5 && overview_t < 0.5 {
-            root = root.child(self.render_left_dock(h, next_addr.as_deref(), cx));
+            root = root.child(self.render_left_dock(h, bezel_h, next_addr.as_deref(), cx));
         }
 
-        // Layer 2D: Bottom control bar
-        root = root.child(
-            div()
-                .absolute()
-                .bottom_3()
-                .left(px((w * 0.5 - 460.0).max(16.0)))
-                .w(px(920.0))
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .px_3()
-                        .py_1()
-                        .rounded_full()
-                        .bg(rgb(0x111622))
-                        .border_1()
-                        .border_color(rgb(0x283044))
-                        .text_xs()
-                        .text_color(rgb(0x7f849c))
-                        .child(
-                            "Alt+G: Go  ·  Alt+I: Pin (≤4)  ·  Alt+N/→: Next  ·  Alt+P/←: Recall  ·  Alt+F: Curtain  ·  Alt+O: Overview  ·  Alt+T: TRM",
-                        ),
-                ),
-        );
+        // Layer 2D: Bottom Bezel Keybindings Bar
+        let bezel_items = [
+            ("Alt+G", "Go"),
+            ("Alt+N/P", "Ring"),
+            ("Alt+I", "Pin"),
+            ("Alt+1-6", "Related"),
+            ("Alt+D", "Dock"),
+            ("Alt+F", "Fullscreen"),
+            ("Alt+T", "TRM"),
+            ("Alt+B", "Tab"),
+            ("Alt+,", "Settings"),
+        ];
+        let mut bezel = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .h(px(bezel_h))
+            .px_4()
+            .bg(rgb(0x090d14))
+            .border_t_1()
+            .border_color(rgb(0x1f2636))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_4()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        for (key, desc) in bezel_items {
+            bezel = bezel.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(rgb(0x141b28))
+                            .border_1()
+                            .border_color(rgb(0x283247))
+                            .text_size(px((ui_px - 2.0).max(11.0)))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0x89b4fa))
+                            .child(key),
+                    )
+                    .child(
+                        div()
+                            .text_size(px((ui_px - 1.5).max(11.0)))
+                            .text_color(rgb(0x9aa5be))
+                            .child(desc),
+                    ),
+            );
+        }
+        root = root.child(bezel);
 
-        // Layer 3: Quick Go Palette (`Alt+G` / `Ctrl+P`)
+        // Layer 3: Settings Panel (`Alt+,`)
+        if self.settings_open {
+            root = root.child(self.render_settings_panel(cx));
+        }
+
+        // Layer 4: Quick Go Palette (`Alt+G`)
         if self.quick_find_open {
             root = root.child(self.render_quick_find_overlay(w, cx));
         }
 
         root
+    }
+}
+
+impl FoveaApp {
+    fn render_settings_panel(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let ui_px = self.ui_font_px;
+        let sm_px = (ui_px - 1.5).max(11.0);
+        let fallback_fonts = vec![
+            "JetBrains Mono".to_string(),
+            "Ubuntu Sans Mono".to_string(),
+            "Noto Sans Mono".to_string(),
+            "DejaVu Sans Mono".to_string(),
+        ];
+        let font_choices = if self.available_mono_fonts.is_empty() {
+            fallback_fonts
+        } else {
+            self.available_mono_fonts.clone()
+        };
+
+        let mut font_row = div().flex().flex_wrap().gap_1p5();
+        for (i, fam) in font_choices.into_iter().enumerate() {
+            let active = self.mono_font_family.as_ref() == fam;
+            let fam_c = fam.clone();
+            font_row = font_row.child(cockpit_btn(
+                match i {
+                    0 => "set-font-0",
+                    1 => "set-font-1",
+                    2 => "set-font-2",
+                    3 => "set-font-3",
+                    4 => "set-font-4",
+                    5 => "set-font-5",
+                    6 => "set-font-6",
+                    _ => "set-font-n",
+                },
+                fam,
+                active,
+                sm_px,
+                cx.listener(move |this, _, _, cx| {
+                    this.mono_font_family = SharedString::from(fam_c.clone());
+                    this.font_initialized = true;
+                    this.persist_state();
+                    cx.notify();
+                }),
+            ));
+        }
+
+        div()
+            .id("fovea-settings-panel")
+            .absolute()
+            .top(px(58.0))
+            .right(px(16.0))
+            .w(px(430.0))
+            .p_4()
+            .rounded_xl()
+            .bg(rgb(0x0d111a))
+            .border_1()
+            .border_color(rgb(0x61afef))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_move(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(rgb(0x1f2636))
+                    .child(
+                        div()
+                            .text_size(px(ui_px + 1.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xcdd6f4))
+                            .child("Fovea Settings (Alt+,)"),
+                    )
+                    .child(cockpit_btn(
+                        "set-close",
+                        "Close (Esc)",
+                        false,
+                        sm_px,
+                        cx.listener(|this, _, _, cx| {
+                            this.settings_open = false;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(px(sm_px))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0x89b4fa))
+                            .child("Control UI Font Size"),
+                    )
+                    .child({
+                        let mut r = div().flex().gap_1p5();
+                        for (id, sz) in [
+                            ("set-ui-13", 13.0_f32),
+                            ("set-ui-15", 15.0_f32),
+                            ("set-ui-17", 17.0_f32),
+                            ("set-ui-19", 19.0_f32),
+                        ] {
+                            r = r.child(cockpit_btn(
+                                id,
+                                format!("{}px", sz as i32),
+                                (self.ui_font_px - sz).abs() < 0.5,
+                                sm_px,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.ui_font_px = sz;
+                                    this.persist_state();
+                                    cx.notify();
+                                }),
+                            ));
+                        }
+                        r
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(px(sm_px))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0x89b4fa))
+                            .child("Terminal Font Size"),
+                    )
+                    .child({
+                        let mut r = div().flex().flex_wrap().gap_1p5();
+                        for (id, sz) in [
+                            ("set-term-15", 15.0_f32),
+                            ("set-term-17", 17.0_f32),
+                            ("set-term-19", 19.0_f32),
+                            ("set-term-21", 21.0_f32),
+                            ("set-term-24", 24.0_f32),
+                        ] {
+                            r = r.child(cockpit_btn(
+                                id,
+                                format!("{}px", sz as i32),
+                                (self.term_font_px - sz).abs() < 0.5,
+                                sm_px,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.term_font_px = sz;
+                                    this.persist_state();
+                                    cx.notify();
+                                }),
+                            ));
+                        }
+                        r
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(px(sm_px))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0x89b4fa))
+                            .child("Terminal Font Family"),
+                    )
+                    .child(font_row),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(px(sm_px))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0x89b4fa))
+                            .child("Fullscreen CLI Reading Width (Alt+F)"),
+                    )
+                    .child({
+                        let mut r = div().flex().gap_1p5();
+                        for (id, cols, lbl) in [
+                            ("set-fs-100", 100_u16, "100 cols"),
+                            ("set-fs-120", 120_u16, "120 cols"),
+                            ("set-fs-140", 140_u16, "140 cols"),
+                            ("set-fs-full", 0_u16, "Full"),
+                        ] {
+                            r = r.child(cockpit_btn(
+                                id,
+                                lbl,
+                                self.fullscreen_max_cols == cols,
+                                sm_px,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.fullscreen_max_cols = cols;
+                                    this.persist_state();
+                                    cx.notify();
+                                }),
+                            ));
+                        }
+                        r
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(px(sm_px))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0x89b4fa))
+                            .child("Spatial Backdrop & Chrome Bridge"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child(cockpit_btn(
+                                "set-terrain",
+                                if self.show_terrain {
+                                    "Shaded Terrain: ON"
+                                } else {
+                                    "Shaded Terrain: OFF"
+                                },
+                                self.show_terrain,
+                                sm_px,
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_terrain = !this.show_terrain;
+                                    this.persist_state();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(cockpit_btn(
+                                "set-chrome-ring",
+                                if self.show_chrome_tabs {
+                                    "Chrome in Ring: ON"
+                                } else {
+                                    "Chrome in Ring: OFF"
+                                },
+                                self.show_chrome_tabs,
+                                sm_px,
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_chrome_tabs = !this.show_chrome_tabs;
+                                    this.sync_chrome_nodes();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(cockpit_btn(
+                                "set-auto-bring",
+                                if self.auto_bring_tab {
+                                    "Auto-Bring Tab: ON"
+                                } else {
+                                    "Auto-Bring Tab: OFF"
+                                },
+                                self.auto_bring_tab,
+                                sm_px,
+                                cx.listener(|this, _, _, cx| {
+                                    this.auto_bring_tab = !this.auto_bring_tab;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(px(sm_px))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0x89b4fa))
+                            .child("Attention Focus Mode (τ)"),
+                    )
+                    .child({
+                        let mut r = div().flex().gap_1p5();
+                        for (id, mode) in [
+                            ("set-tau-deep", FocusMode::DeepFocus),
+                            ("set-tau-flow", FocusMode::Flow),
+                            ("set-tau-poll", FocusMode::PollStack),
+                        ] {
+                            r = r.child(cockpit_btn(
+                                id,
+                                mode.short_label(),
+                                self.focus_mode == mode,
+                                sm_px,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.set_focus_mode(mode, cx);
+                                }),
+                            ));
+                        }
+                        r
+                    }),
+            )
+            .into_any_element()
     }
 }

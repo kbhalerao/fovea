@@ -25,7 +25,6 @@ pub(crate) fn measure_mono_cell(window: &mut Window, base_font: &Font, font_size
     (measured_w, cell_h)
 }
 
-pub(crate) const TERM_FONT_SIZE: f32 = 19.0;
 pub(crate) static INSTALLED_MONO_FONTS: OnceLock<Vec<String>> = OnceLock::new();
 
 pub(crate) fn installed_mono_fonts(window: &Window) -> &'static [String] {

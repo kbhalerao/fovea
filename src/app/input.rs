@@ -472,6 +472,15 @@ impl FoveaApp {
         let mods = &ev.keystroke.modifiers;
         let key = ev.keystroke.key.as_str();
 
+        if self.settings_open {
+            if key == "escape" && !mods.alt && !mods.control && !mods.platform {
+                self.settings_open = false;
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+
         if self.quick_find_open {
             if mods.alt || mods.platform || mods.function {
                 return;
@@ -777,7 +786,10 @@ impl FoveaApp {
     }
 
     pub(crate) fn on_escape(&mut self, _: &EscapeAction, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.quick_find_open {
+        if self.settings_open {
+            self.settings_open = false;
+            cx.notify();
+        } else if self.quick_find_open {
             self.quick_find_open = false;
             self.quick_find_query.clear();
             self.quick_find_selected = 0;

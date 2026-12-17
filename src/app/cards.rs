@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -9,12 +10,10 @@ use gpui::{
 };
 
 use crate::{
-    carousel::{CarouselNode, EffectiveStatus, NodeOrigin},
+    carousel::{CarouselNode, EffectiveStatus, NodeOrigin, flatten_session_hierarchy},
     chrome_bridge::{ChromeTab, truncate_chars},
-    fonts::{
-        TERM_FONT_SIZE, default_mono_font_family, installed_mono_fonts, measure_mono_cell,
-        terminal_mono_font,
-    },
+    fonts::{default_mono_font_family, installed_mono_fonts, measure_mono_cell, terminal_mono_font},
+    icons::render_node_badge,
     vt::paint_vt_frame,
     widgets::{cockpit_btn, lineage_btn},
 };
@@ -30,19 +29,28 @@ impl FoveaApp {
         chrome_connected: bool,
         curtain_t: f32,
         allow_vt_resize: bool,
+        zen_fullscreen: bool,
+        is_multi_pane: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         if let NodeOrigin::Chrome(ref tab) = node.origin {
             return self.render_chrome_tab_card(node.clone(), tab.clone(), cx);
         }
 
+        let ui_px = self.ui_font_px;
+        let sm_px = if is_multi_pane {
+            (ui_px - 2.5).max(10.5)
+        } else {
+            (ui_px - 1.5).max(11.0)
+        };
         let status = node.effective_status();
         let parent_addr = node.parent.clone();
-        let has_lineage = parent_addr.is_some() || !children.is_empty();
+        let has_lineage = !is_multi_pane && (parent_addr.is_some() || !children.is_empty());
         let show_companions_pane =
-            curtain_t > 0.35 && (!children.is_empty() || !related_tabs.is_empty());
+            !is_multi_pane && curtain_t > 0.35 && (!children.is_empty() || !related_tabs.is_empty());
 
-        let terminal_viewport = self.render_vt_terminal(&node.address, allow_vt_resize, cx);
+        let terminal_viewport =
+            self.render_vt_terminal(&node.address, allow_vt_resize, zen_fullscreen, cx);
 
         let main_body = if show_companions_pane {
             let mut companion_col = div()
@@ -153,6 +161,7 @@ impl FoveaApp {
                                         "comp-focus",
                                         "Focus",
                                         true,
+                                        sm_px,
                                         cx.listener(move |this, _, _, _| {
                                             this.send_chrome_cmd("focus", &focus_t);
                                         }),
@@ -161,6 +170,7 @@ impl FoveaApp {
                                         "comp-pop",
                                         "Pop Out ↗",
                                         false,
+                                        sm_px,
                                         cx.listener(move |this, _, _, _| {
                                             this.send_chrome_cmd("popout", &pop_t);
                                         }),
@@ -169,6 +179,7 @@ impl FoveaApp {
                                         "comp-close",
                                         "Close ×",
                                         false,
+                                        sm_px,
                                         cx.listener(move |this, _, _, cx| {
                                             this.close_chrome_tab(&close_t, cx);
                                         }),
@@ -204,51 +215,48 @@ impl FoveaApp {
                     .flex()
                     .justify_between()
                     .items_center()
+                    .gap_2()
                     .child(
                         div()
+                            .flex_1()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap_2()
                             .child(div().size_2p5().rounded_full().bg(status.color()))
                             .child(
                                 div()
-                                    .text_base()
+                                    .text_size(px(if is_multi_pane {
+                                        (ui_px - 0.5).max(12.5)
+                                    } else {
+                                        ui_px + 2.0
+                                    }))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(rgb(0xcdd6f4))
+                                    .overflow_hidden()
                                     .child(node.label.clone()),
                             )
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgb(0x242938))
-                                    .text_xs()
-                                    .text_color(rgb(0x89b4fa))
-                                    .child(node.address.clone()),
-                            )
-                            .child({
-                                let (kind_tag, kind_col) = node.kind_badge();
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgb(0x1c2130))
-                                    .border_1()
-                                    .border_color(kind_col)
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(kind_col)
-                                    .child(kind_tag)
+                            .when(!is_multi_pane, |row| {
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(0x242938))
+                                        .text_size(px(sm_px))
+                                        .text_color(rgb(0x89b4fa))
+                                        .child(node.address.clone()),
+                                )
                             })
-                            .when(node.machine.as_ref() != "local", |el| {
+                            .child(render_node_badge(&node, 18.0))
+                            .when(!is_multi_pane && node.machine.as_ref() != "local", |el| {
                                 el.child(
                                     div()
                                         .px_1p5()
                                         .py_0p5()
                                         .rounded_sm()
                                         .bg(rgb(0x2e2340))
-                                        .text_xs()
+                                        .text_size(px(sm_px))
                                         .text_color(rgb(0xcba6f7))
                                         .child(node.machine.clone()),
                                 )
@@ -258,32 +266,56 @@ impl FoveaApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0xa6adc8))
-                                    .child(format!("{} · {} turns", node.agent, node.turn)),
-                            )
+                            .gap_1p5()
+                            .when(is_multi_pane, |row| {
+                                row.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(0x16243d))
+                                        .border_1()
+                                        .border_color(rgb(0x61afef))
+                                        .text_size(px(sm_px))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(rgb(0x89b4fa))
+                                        .child("ACTIVE · Alt+N/P"),
+                                )
+                            })
+                            .when(!is_multi_pane, |row| {
+                                row.child(
+                                    div()
+                                        .text_size(px(sm_px))
+                                        .text_color(rgb(0xa6adc8))
+                                        .child(format!("{} · {} turns", node.agent, node.turn)),
+                                )
+                            })
                             .child(
                                 div()
                                     .px_2()
                                     .py_0p5()
                                     .rounded_full()
                                     .bg(status.color().alpha(0.18))
-                                    .text_xs()
+                                    .text_size(px(sm_px))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(status.color())
                                     .child(status.label()),
                             )
                             .child(cockpit_btn(
                                 "btn-pin-focused",
-                                if self.is_pinned(&node.address) {
+                                if is_multi_pane {
+                                    if self.is_pinned(&node.address) {
+                                        "Unpin"
+                                    } else {
+                                        "Pin"
+                                    }
+                                } else if self.is_pinned(&node.address) {
                                     "Pinned × (Alt+I)"
                                 } else {
                                     "Pin (Alt+I)"
                                 },
                                 self.is_pinned(&node.address),
+                                sm_px,
                                 {
                                     let p_addr = node.address.clone();
                                     cx.listener(move |this, _, _, cx| {
@@ -291,31 +323,36 @@ impl FoveaApp {
                                     })
                                 },
                             ))
-                            .child(cockpit_btn(
-                                "btn-cycle-size",
-                                format!("{}×{}", self.panel_w as i32, self.panel_h as i32),
-                                false,
-                                cx.listener(|this, _, _, cx| this.cycle_fovea_preset(cx)),
-                            )),
+                            .when(!is_multi_pane, |row| {
+                                row.child(cockpit_btn(
+                                    "btn-cycle-size",
+                                    format!("{}×{}", self.panel_w as i32, self.panel_h as i32),
+                                    false,
+                                    sm_px,
+                                    cx.listener(|this, _, _, cx| this.cycle_fovea_preset(cx)),
+                                ))
+                            }),
                     ),
             )
-            .child(
-                div()
-                    .px_4()
-                    .py_1p5()
-                    .bg(rgb(0x141926))
-                    .border_b_1()
-                    .border_color(rgb(0x23293a))
-                    .flex()
-                    .justify_between()
-                    .text_xs()
-                    .child(div().text_color(rgb(0x7f849c)).child(node.cwd.clone()))
-                    .child(
-                        div()
-                            .text_color(rgb(0xf9e2af))
-                            .child(node.rank.reason.clone()),
-                    ),
-            )
+            .when(!is_multi_pane, |el| {
+                el.child(
+                    div()
+                        .px_4()
+                        .py_1p5()
+                        .bg(rgb(0x141926))
+                        .border_b_1()
+                        .border_color(rgb(0x23293a))
+                        .flex()
+                        .justify_between()
+                        .text_size(px(sm_px))
+                        .child(div().text_color(rgb(0x7f849c)).child(node.cwd.clone()))
+                        .child(
+                            div()
+                                .text_color(rgb(0xf9e2af))
+                                .child(node.rank.reason.clone()),
+                        ),
+                )
+            })
             .when(has_lineage, |el| {
                 let mut row = div()
                     .px_4()
@@ -332,6 +369,7 @@ impl FoveaApp {
                         format!("↑ parent: {p_addr}"),
                         p_addr,
                         rgb(0x89b4fa).into(),
+                        sm_px,
                         cx,
                     ));
                 }
@@ -340,13 +378,14 @@ impl FoveaApp {
                         format!("↳ {c_label}"),
                         c_addr,
                         c_status.color(),
+                        sm_px,
                         cx,
                     ));
                 }
                 el.child(row)
             })
             // Related Chrome Tabs bar
-            .when(chrome_connected || !related_tabs.is_empty(), |el| {
+            .when(!is_multi_pane && (chrome_connected || !related_tabs.is_empty()), |el| {
                 let mut bar = div()
                     .h(px(34.0))
                     .px_4()
@@ -455,6 +494,7 @@ impl FoveaApp {
                         "Auto-bring: OFF (Alt+A)"
                     },
                     self.auto_bring_tab,
+                    sm_px,
                     cx.listener(|this, _, _, cx| {
                         this.auto_bring_tab = !this.auto_bring_tab;
                         if this.auto_bring_tab
@@ -752,6 +792,7 @@ impl FoveaApp {
                                     "btn-send-input",
                                     "Send ↵",
                                     !is_empty,
+                                    sm_px,
                                     cx.listener(|this, _, _, cx| {
                                         this.submit_input(cx);
                                         this.trm_open = false;
@@ -766,6 +807,7 @@ impl FoveaApp {
                             .justify_between()
                             .items_center()
                             .gap_2()
+                            .overflow_hidden()
                             .child(
                                 div()
                                     .flex()
@@ -783,7 +825,7 @@ impl FoveaApp {
                                             } else {
                                                 rgb(0xe5c07b)
                                             })
-                                            .text_xs()
+                                            .text_size(px(sm_px))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(if pty_attached {
                                                 rgb(0x98c379)
@@ -803,17 +845,19 @@ impl FoveaApp {
                                                 .py_0p5()
                                                 .rounded_sm()
                                                 .bg(rgb(0x161f33))
-                                                .text_xs()
+                                                .text_size(px(sm_px))
                                                 .text_color(rgb(0x56b6c2))
                                                 .child(format!("KITTY {kitty_flags}")),
                                         )
                                     })
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(0x7f849c))
-                                            .child("/commands · Hold Space: voice · Shift+↵: newline"),
-                                    ),
+                                    .when(!is_multi_pane, |row| {
+                                        row.child(
+                                            div()
+                                                .text_size(px(sm_px))
+                                                .text_color(rgb(0x7f849c))
+                                                .child("/commands · F5/F6 or Hold Space: voice · Shift+↵: newline"),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -823,68 +867,77 @@ impl FoveaApp {
                                     .when_some(feedback, |row, msg| {
                                         row.child(
                                             div()
-                                                .text_xs()
+                                                .text_size(px(sm_px))
                                                 .text_color(rgb(0x98c379))
                                                 .child(msg),
                                         )
                                     })
-                                    .child(cockpit_btn(
-                                        "key-esc",
-                                        "Esc",
-                                        false,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.send_pty_bytes(b"\x1b", cx);
-                                        }),
-                                    ))
-                                    .child(cockpit_btn(
-                                        "key-tab",
-                                        "Tab",
-                                        false,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.send_pty_bytes(b"\t", cx);
-                                        }),
-                                    ))
-                                    .child(cockpit_btn(
-                                        "key-ctrlc",
-                                        "Ctrl+C",
-                                        false,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.send_pty_bytes(b"\x03", cx);
-                                        }),
-                                    ))
-                                    .child(cockpit_btn(
-                                        "key-up",
-                                        "↑",
-                                        false,
-                                        cx.listener(|this, _, _, cx| {
-                                            let (_, _, app_cursor, _) = this.live_terminal.modes();
-                                            let bytes = if app_cursor { b"\x1bOA" } else { b"\x1b[A" };
-                                            this.send_pty_bytes(bytes, cx);
-                                        }),
-                                    ))
-                                    .child(cockpit_btn(
-                                        "key-down",
-                                        "↓",
-                                        false,
-                                        cx.listener(|this, _, _, cx| {
-                                            let (_, _, app_cursor, _) = this.live_terminal.modes();
-                                            let bytes = if app_cursor { b"\x1bOB" } else { b"\x1b[B" };
-                                            this.send_pty_bytes(bytes, cx);
-                                        }),
-                                    ))
-                                    .child(cockpit_btn(
-                                        "key-enter",
-                                        "Enter",
-                                        false,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.send_pty_bytes(b"\r", cx);
-                                        }),
-                                    ))
+                                    .when(!is_multi_pane, |row| {
+                                        row.child(cockpit_btn(
+                                            "key-esc",
+                                            "Esc",
+                                            false,
+                                            sm_px,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.send_pty_bytes(b"\x1b", cx);
+                                            }),
+                                        ))
+                                        .child(cockpit_btn(
+                                            "key-tab",
+                                            "Tab",
+                                            false,
+                                            sm_px,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.send_pty_bytes(b"\t", cx);
+                                            }),
+                                        ))
+                                        .child(cockpit_btn(
+                                            "key-ctrlc",
+                                            "Ctrl+C",
+                                            false,
+                                            sm_px,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.send_pty_bytes(b"\x03", cx);
+                                            }),
+                                        ))
+                                        .child(cockpit_btn(
+                                            "key-up",
+                                            "↑",
+                                            false,
+                                            sm_px,
+                                            cx.listener(|this, _, _, cx| {
+                                                let (_, _, app_cursor, _) = this.live_terminal.modes();
+                                                let bytes = if app_cursor { b"\x1bOA" } else { b"\x1b[A" };
+                                                this.send_pty_bytes(bytes, cx);
+                                            }),
+                                        ))
+                                        .child(cockpit_btn(
+                                            "key-down",
+                                            "↓",
+                                            false,
+                                            sm_px,
+                                            cx.listener(|this, _, _, cx| {
+                                                let (_, _, app_cursor, _) = this.live_terminal.modes();
+                                                let bytes = if app_cursor { b"\x1bOB" } else { b"\x1b[B" };
+                                                this.send_pty_bytes(bytes, cx);
+                                            }),
+                                        ))
+                                        .child(cockpit_btn(
+                                            "key-enter",
+                                            "Enter",
+                                            false,
+                                            sm_px,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.send_pty_bytes(b"\r", cx);
+                                            }),
+                                        ))
+                                    })
                                     .when(has_selection, |row| {
                                         row.child(cockpit_btn(
                                             "btn-copy-sel",
                                             "Copy",
                                             true,
+                                            sm_px,
                                             cx.listener(|this, _, _, cx| {
                                                 if this.copy_selection(cx) {
                                                     this.selection_anchor = None;
@@ -895,50 +948,76 @@ impl FoveaApp {
                                     })
                                     .child(cockpit_btn(
                                         "btn-toggle-trm",
-                                        "TRM @route (Alt+T)",
+                                        if is_multi_pane {
+                                            "TRM (Alt+T)"
+                                        } else {
+                                            "TRM @route (Alt+T)"
+                                        },
                                         self.trm_open,
+                                        sm_px,
                                         cx.listener(|this, _, _, cx| {
                                             this.trm_open = !this.trm_open;
                                             cx.notify();
                                         }),
-                                    )),
+                                    ))
+                                    .when(is_multi_pane, |row| {
+                                        row.child(cockpit_btn(
+                                            "btn-recall",
+                                            "← Prev",
+                                            false,
+                                            sm_px,
+                                            cx.listener(|this, _, _, cx| this.recall_dismissed(cx)),
+                                        ))
+                                        .child(cockpit_btn(
+                                            "btn-dismiss-next",
+                                            "Next →",
+                                            true,
+                                            sm_px,
+                                            cx.listener(|this, _, _, cx| this.dismiss_and_pull_next(cx)),
+                                        ))
+                                    }),
                             ),
                     )
             })
-            .child(
-                div()
-                    .px_4()
-                    .py_2()
-                    .bg(rgb(0x0f1217))
-                    .border_t_1()
-                    .border_color(rgb(0x323844))
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(cockpit_btn(
-                                "btn-sim-wait",
-                                "Sim Waiting (Alt+W)",
-                                false,
-                                cx.listener(|this, _, _, cx| this.simulate_waiting(cx)),
-                            ))
-                            .child(cockpit_btn(
-                                "btn-recall",
-                                "← Prev (Alt+P)",
-                                false,
-                                cx.listener(|this, _, _, cx| this.recall_dismissed(cx)),
-                            )),
-                    )
-                    .child(cockpit_btn(
-                        "btn-dismiss-next",
-                        "Next → (Alt+N)",
-                        true,
-                        cx.listener(|this, _, _, cx| this.dismiss_and_pull_next(cx)),
-                    )),
-            )
+            .when(!is_multi_pane, |el| {
+                el.child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .bg(rgb(0x0f1217))
+                        .border_t_1()
+                        .border_color(rgb(0x323844))
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(cockpit_btn(
+                                    "btn-sim-wait",
+                                    "Sim Waiting (Alt+Shift+W)",
+                                    false,
+                                    sm_px,
+                                    cx.listener(|this, _, _, cx| this.simulate_waiting(cx)),
+                                ))
+                                .child(cockpit_btn(
+                                    "btn-recall",
+                                    "← Prev (Alt+P)",
+                                    false,
+                                    sm_px,
+                                    cx.listener(|this, _, _, cx| this.recall_dismissed(cx)),
+                                )),
+                        )
+                        .child(cockpit_btn(
+                            "btn-dismiss-next",
+                            "Next → (Alt+N)",
+                            true,
+                            sm_px,
+                            cx.listener(|this, _, _, cx| this.dismiss_and_pull_next(cx)),
+                        )),
+                )
+            })
             .into_any_element()
     }
 
@@ -946,6 +1025,7 @@ impl FoveaApp {
         &self,
         expected_addr: &str,
         allow_vt_resize: bool,
+        zen_fullscreen: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let frame_opt = self
@@ -960,11 +1040,14 @@ impl FoveaApp {
         let entity = cx.entity().clone();
         let fallback_msg = self.focused_screen.clone();
         let active_mono_family = self.mono_font_family.clone();
+        let term_font_px = self.term_font_px;
         let needs_font_init = !self.font_initialized || self.available_mono_fonts.is_empty();
         let prev_cell_w = self.term_cell_w;
         let prev_cell_h = self.term_cell_h;
+        let max_zen_w = (self.fullscreen_max_cols as f32 * self.term_cell_w.max(6.0) + 28.0)
+            .max(520.0);
 
-        div()
+        let viewport = div()
             .id("fovea-vt-viewport")
             .relative()
             .flex_1()
@@ -1062,7 +1145,7 @@ impl FoveaApp {
                         };
                         let base_font = terminal_mono_font(target_family.clone());
                         let (measured_w, cell_h) =
-                            measure_mono_cell(window, &base_font, TERM_FONT_SIZE);
+                            measure_mono_cell(window, &base_font, term_font_px);
                         if allow_vt_resize {
                             let usable_w = (f32::from(bounds.size.width) - 20.0).max(120.0);
                             let usable_h = (f32::from(bounds.size.height) - 16.0).max(80.0);
@@ -1101,11 +1184,12 @@ impl FoveaApp {
                             bounds,
                             frame_opt.as_ref(),
                             &fallback_msg,
-                            TERM_FONT_SIZE,
+                            term_font_px,
                             cell_w,
                             cell_h,
                             &base_font,
                             selection,
+                            false,
                             window,
                             cx,
                         );
@@ -1134,8 +1218,22 @@ impl FoveaApp {
                         }))
                         .child(format!("↑ scrollback +{scrollback_offset} (click for live)")),
                 )
-            })
-            .into_any_element()
+            });
+
+        if zen_fullscreen {
+            div()
+                .flex_1()
+                .bg(rgb(0x13161b))
+                .flex()
+                .flex_col()
+                .items_center()
+                .pb(px(36.0))
+                .overflow_hidden()
+                .child(viewport.w(px(max_zen_w)).max_w_full())
+                .into_any_element()
+        } else {
+            viewport.into_any_element()
+        }
     }
 
     pub(super) fn render_chrome_tab_card(
@@ -1148,6 +1246,8 @@ impl FoveaApp {
         let pop_t = tab.clone();
         let close_t = tab.clone();
         let accent: Hsla = rgb(0x94e2d5).into();
+        let ui_px = self.ui_font_px;
+        let sm_px = (ui_px - 1.5).max(11.0);
 
         div()
             .size_full()
@@ -1211,6 +1311,7 @@ impl FoveaApp {
                                     "Pin (Alt+I)"
                                 },
                                 self.is_pinned(&node.address),
+                                sm_px,
                                 {
                                     let p_addr = node.address.clone();
                                     cx.listener(move |this, _, _, cx| {
@@ -1260,6 +1361,7 @@ impl FoveaApp {
                                 "tab-card-focus",
                                 "Focus in Chrome (Alt+B)",
                                 true,
+                                sm_px,
                                 cx.listener(move |this, _, _, _| {
                                     this.send_chrome_cmd("focus", &focus_t);
                                 }),
@@ -1268,14 +1370,16 @@ impl FoveaApp {
                                 "tab-card-popout",
                                 "Pop Out Window ↗",
                                 false,
+                                sm_px,
                                 cx.listener(move |this, _, _, _| {
                                     this.send_chrome_cmd("popout", &pop_t);
                                 }),
                             ))
                             .child(cockpit_btn(
                                 "tab-card-close",
-                                "Close Chrome Tab (Alt+X)",
+                                "Close Chrome Tab (Alt+Shift+X)",
                                 false,
+                                sm_px,
                                 cx.listener(move |this, _, _, cx| {
                                     this.close_chrome_tab(&close_t, cx);
                                 }),
@@ -1296,12 +1400,14 @@ impl FoveaApp {
                         "tab-card-recall",
                         "← Prev (Alt+P)",
                         false,
+                        sm_px,
                         cx.listener(|this, _, _, cx| this.recall_dismissed(cx)),
                     ))
                     .child(cockpit_btn(
                         "tab-card-dismiss",
                         "Next → (Alt+N)",
                         true,
+                        sm_px,
                         cx.listener(|this, _, _, cx| this.dismiss_and_pull_next(cx)),
                     )),
             )
@@ -1320,8 +1426,9 @@ impl FoveaApp {
         let hover_addr = node.address.clone();
         let pin_addr = node.address.clone();
         let focus_addr = node.address.clone();
+        let ui_px = self.ui_font_px;
+        let sm_px = (ui_px - 1.5).max(11.0);
         let st = node.effective_status();
-        let (kind_tag, kind_col) = node.kind_badge();
         let accent = node.accent_color();
         let tag_label = if is_peek {
             "PEEK"
@@ -1382,6 +1489,7 @@ impl FoveaApp {
                                 "sec-tab-focus",
                                 "Focus in Chrome",
                                 true,
+                                sm_px,
                                 cx.listener(move |this, _, _, _| {
                                     this.send_chrome_cmd("focus", &focus_t);
                                 }),
@@ -1390,6 +1498,7 @@ impl FoveaApp {
                                 "sec-tab-popout",
                                 "Pop Out ↗",
                                 false,
+                                sm_px,
                                 cx.listener(move |this, _, _, _| {
                                     this.send_chrome_cmd("popout", &pop_t);
                                 }),
@@ -1398,6 +1507,7 @@ impl FoveaApp {
                                 "sec-tab-close",
                                 "Close",
                                 false,
+                                sm_px,
                                 cx.listener(move |this, _, _, cx| {
                                     this.close_chrome_tab(&close_t, cx);
                                 }),
@@ -1407,9 +1517,18 @@ impl FoveaApp {
             }
             NodeOrigin::Herdr => {
                 let frame_opt = self.vt_frames.get(&node.address).cloned();
+                let frame_cols = frame_opt
+                    .as_ref()
+                    .and_then(|f| f.lines.first())
+                    .map(|r| r.plain_cells.len())
+                    .unwrap_or(120);
                 let fallback_msg: SharedString =
                     format!("Streaming live output from {} ({})…", node.label, node.address).into();
-                let font_size = if compact_font { 16.0_f32 } else { TERM_FONT_SIZE };
+                let preferred_px = if compact_font {
+                    (self.term_font_px - 3.0).max(12.5)
+                } else {
+                    (self.term_font_px - 2.0).max(13.0)
+                };
                 let mono_family = self.mono_font_family.clone();
                 div()
                     .flex_1()
@@ -1417,12 +1536,17 @@ impl FoveaApp {
                     .overflow_hidden()
                     .child(
                         canvas(
-                            move |_bounds, window, _cx| {
-                                let base_font = terminal_mono_font(mono_family.clone());
-                                let (cell_w, cell_h) = measure_mono_cell(window, &base_font, font_size);
-                                (cell_w, cell_h, base_font)
+                            move |bounds, window, _cx| {
+                                crate::vt::fit_vt_cell_layout(
+                                    f32::from(bounds.size.width),
+                                    frame_cols,
+                                    preferred_px,
+                                    8.5,
+                                    mono_family.clone(),
+                                    window,
+                                )
                             },
-                            move |bounds, (cell_w, cell_h, base_font), window, cx| {
+                            move |bounds, (font_size, cell_w, cell_h, base_font), window, cx| {
                                 paint_vt_frame(
                                     bounds,
                                     frame_opt.as_ref(),
@@ -1432,6 +1556,7 @@ impl FoveaApp {
                                     cell_h,
                                     &base_font,
                                     None,
+                                    true,
                                     window,
                                     cx,
                                 );
@@ -1472,35 +1597,26 @@ impl FoveaApp {
                             .gap_1p5()
                             .overflow_hidden()
                             .child(div().size_2().rounded_full().bg(accent))
+                            .child(render_node_badge(&node, 16.0))
                             .child(
                                 div()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .bg(rgb(0x1c2130))
-                                    .border_1()
-                                    .border_color(kind_col)
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(kind_col)
-                                    .child(kind_tag),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
+                                    .text_size(px((self.ui_font_px - 1.0).max(11.5)))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(0xcdd6f4))
                                     .overflow_hidden()
                                     .child(node.label.clone()),
                             )
-                            .child(
-                                div()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .bg(rgb(0x242938))
-                                    .text_xs()
-                                    .text_color(rgb(0x89b4fa))
-                                    .child(node.address.clone()),
-                            ),
+                            .when(!compact_font, |row| {
+                                row.child(
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(rgb(0x242938))
+                                        .text_size(px((self.ui_font_px - 2.5).max(10.5)))
+                                        .text_color(rgb(0x89b4fa))
+                                        .child(node.address.clone()),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -1575,18 +1691,27 @@ impl FoveaApp {
     pub(super) fn render_dock_row(
         &self,
         n: &CarouselNode,
+        depth: usize,
+        is_last: bool,
         next_addr: Option<&str>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let addr = n.address.clone();
         let hover_addr = n.address.clone();
         let pin_addr = n.address.clone();
+        let ui_px = self.ui_font_px;
+        let sm_px = (ui_px - 2.0).max(11.0);
+        let indent_px = (depth.min(4) as f32) * 14.0;
+        let branch_glyph = if depth > 0 {
+            Some(if is_last { "└" } else { "├" })
+        } else {
+            None
+        };
         let is_active = self.focused_addr.as_deref() == Some(addr.as_str());
         let is_pinned = self.is_pinned(&addr);
         let is_hovered_dock = self.dock_hover_addr.as_deref() == Some(addr.as_str());
         let is_next = next_addr == Some(addr.as_str()) && !is_active;
         let st = n.effective_status();
-        let (kind_tag, kind_col) = n.kind_badge();
         let sub_tag = if n.is_chrome() {
             format!("chrome · {}", n.workspace)
         } else {
@@ -1617,13 +1742,16 @@ impl FoveaApp {
 
         div()
             .id(SharedString::from(format!("dock-row-{addr}")))
-            .px_2()
+            .pl(px(8.0 + indent_px))
+            .pr_2()
             .py_1p5()
             .rounded_md()
             .bg(if is_active {
                 rgb(0x1a2538)
             } else if is_hovered_dock {
                 rgb(0x172033)
+            } else if depth > 0 {
+                rgb(0x0b1019)
             } else {
                 rgb(0x0e131e)
             })
@@ -1632,19 +1760,10 @@ impl FoveaApp {
             .cursor_pointer()
             .hover(|s| s.bg(rgb(0x172030)))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered {
-                    if this.dock_hover_addr.as_deref() != Some(hover_addr.as_str()) {
-                        this.dock_hover_addr = Some(hover_addr.clone());
-                        this.hovered_addr = Some(hover_addr.clone());
-                        this.recompute_carousel_targets();
-                        this.sync_live_screen_target();
-                        cx.notify();
-                    }
-                } else if this.dock_hover_addr.as_deref() == Some(hover_addr.as_str()) {
-                    this.dock_hover_addr = None;
-                    if this.hovered_addr.as_deref() == Some(hover_addr.as_str()) {
-                        this.hovered_addr = None;
-                    }
+                if *hovered && this.dock_hover_addr.as_deref() != Some(hover_addr.as_str()) {
+                    this.dock_hover_addr = Some(hover_addr.clone());
+                    this.hovered_addr = Some(hover_addr.clone());
+                    this.dock_pointer_inside = true;
                     this.recompute_carousel_targets();
                     this.sync_live_screen_target();
                     cx.notify();
@@ -1662,21 +1781,20 @@ impl FoveaApp {
                     .items_center()
                     .gap_1p5()
                     .overflow_hidden()
+                    .when_some(branch_glyph, |el, glyph| {
+                        el.child(
+                            div()
+                                .text_size(px(sm_px))
+                                .text_color(rgb(0x4b556e))
+                                .child(glyph),
+                        )
+                    })
                     .child(div().size_1p5().rounded_full().bg(st.color()))
-                    .child(
-                        div()
-                            .px_1()
-                            .rounded_sm()
-                            .bg(rgb(0x161c29))
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(kind_col)
-                            .child(kind_tag),
-                    )
+                    .child(render_node_badge(n, 14.0))
                     .child(
                         div()
                             .flex_1()
-                            .text_xs()
+                            .text_size(px((ui_px - 1.0).max(12.0)))
                             .font_weight(if is_active {
                                 FontWeight::BOLD
                             } else {
@@ -1702,7 +1820,7 @@ impl FoveaApp {
                             } else {
                                 rgb(0x232b3d)
                             })
-                            .text_xs()
+                            .text_size(px(sm_px))
                             .font_weight(FontWeight::BOLD)
                             .text_color(if is_pinned {
                                 rgb(0xf9e2af)
@@ -1729,7 +1847,7 @@ impl FoveaApp {
                         div()
                             .flex_1()
                             .font_family(self.mono_font_family.clone())
-                            .text_xs()
+                            .text_size(px(sm_px))
                             .text_color(rgb(0x6c7388))
                             .overflow_hidden()
                             .child(sub_tag),
@@ -1737,7 +1855,7 @@ impl FoveaApp {
                     .when_some(badge, |el, (txt, col)| {
                         el.child(
                             div()
-                                .text_xs()
+                                .text_size(px(sm_px))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(col)
                                 .child(txt),
@@ -1750,10 +1868,13 @@ impl FoveaApp {
     pub(super) fn render_left_dock(
         &self,
         h: f32,
+        bezel_h: f32,
         next_addr: Option<&str>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let total = self.nodes.len();
+        let ui_px = self.ui_font_px;
+        let sm_px = (ui_px - 2.0).max(11.0);
         if !self.dock_open {
             return div()
                 .id("dock-open-pill")
@@ -1766,7 +1887,7 @@ impl FoveaApp {
                 .bg(Hsla::from(rgb(0x0d111a)).alpha(0.88))
                 .border_1()
                 .border_color(rgb(0x283044))
-                .text_xs()
+                .text_size(px(ui_px - 1.0))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(0xcdd6f4))
                 .cursor_pointer()
@@ -1780,25 +1901,12 @@ impl FoveaApp {
                 .into_any_element();
         }
 
-        let status_rank = |st: EffectiveStatus| -> u8 {
-            match st {
-                EffectiveStatus::Waiting => 0,
-                EffectiveStatus::Working => 1,
-                EffectiveStatus::Done => 2,
-            }
-        };
-
-        let mut sessions: Vec<&CarouselNode> =
-            self.nodes.iter().filter(|n| !n.is_chrome()).collect();
-        sessions.sort_by(|a, b| {
-            status_rank(a.effective_status())
-                .cmp(&status_rank(b.effective_status()))
-                .then_with(|| {
-                    a.label
-                        .to_ascii_lowercase()
-                        .cmp(&b.label.to_ascii_lowercase())
-                })
-        });
+        let hierarchy = flatten_session_hierarchy(&self.nodes);
+        let by_addr: HashMap<&str, &CarouselNode> = self
+            .nodes
+            .iter()
+            .map(|n| (n.address.as_str(), n))
+            .collect();
 
         let mut tabs: Vec<&CarouselNode> = if self.show_chrome_tabs {
             self.nodes.iter().filter(|n| n.is_chrome()).collect()
@@ -1811,7 +1919,7 @@ impl FoveaApp {
                 .cmp(&b.label.to_ascii_lowercase())
         });
 
-        let dock_h = (h - 104.0).clamp(240.0, 1400.0);
+        let dock_h = (h - 68.0 - bezel_h).clamp(240.0, 1400.0);
         let mut scroll_col = div()
             .id("fovea-left-dock-scroll")
             .flex_1()
@@ -1824,14 +1932,17 @@ impl FoveaApp {
                 div()
                     .px_1()
                     .py_0p5()
-                    .text_xs()
+                    .text_size(px(sm_px))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(0x7f849c))
-                    .child(format!("SESSIONS ({})", sessions.len())),
+                    .child(format!("SESSIONS ({})", hierarchy.len())),
             );
 
-        for n in sessions {
-            scroll_col = scroll_col.child(self.render_dock_row(n, next_addr, cx));
+        for row in hierarchy {
+            if let Some(n) = by_addr.get(row.address.as_str()) {
+                scroll_col =
+                    scroll_col.child(self.render_dock_row(n, row.depth, row.is_last, next_addr, cx));
+            }
         }
 
         if !tabs.is_empty() {
@@ -1840,13 +1951,13 @@ impl FoveaApp {
                     .mt_1p5()
                     .px_1()
                     .py_0p5()
-                    .text_xs()
+                    .text_size(px(sm_px))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(0x56b6c2))
                     .child(format!("CHROME TABS ({})", tabs.len())),
             );
             for n in tabs {
-                scroll_col = scroll_col.child(self.render_dock_row(n, next_addr, cx));
+                scroll_col = scroll_col.child(self.render_dock_row(n, 0, true, next_addr, cx));
             }
         }
 
@@ -1854,29 +1965,34 @@ impl FoveaApp {
             .id("fovea-left-dock")
             .absolute()
             .left(px(12.0))
-            .top(px(52.0))
-            .w(px(244.0))
+            .top(px(54.0))
+            .w(px(276.0))
             .h(px(dock_h))
             .rounded_xl()
-            .bg(Hsla::from(rgb(0x0b0f17)).alpha(0.88))
+            .bg(Hsla::from(rgb(0x0b0f17)).alpha(0.90))
             .border_1()
-            .border_color(rgb(0x283044))
+            .border_color(if self.dock_pointer_inside {
+                rgb(0x61afef)
+            } else {
+                rgb(0x283044)
+            })
             .overflow_hidden()
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_move(|_, _, cx| cx.stop_propagation())
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if !*hovered && this.dock_hover_addr.is_some() {
+                this.dock_pointer_inside = *hovered;
+                if !*hovered {
                     if let Some(prev) = this.dock_hover_addr.take()
                         && this.hovered_addr.as_deref() == Some(prev.as_str())
                     {
                         this.hovered_addr = None;
                     }
                     this.recompute_carousel_targets();
-                    this.sync_live_screen_target();
-                    cx.notify();
                 }
+                this.sync_live_screen_target();
+                cx.notify();
             }))
             .child(
                 div()
@@ -1895,7 +2011,7 @@ impl FoveaApp {
                             .gap_1p5()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(sm_px))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(0xcdd6f4))
                                     .child(format!("CARDS ({total})")),
@@ -1908,7 +2024,7 @@ impl FoveaApp {
                                         .py_0p5()
                                         .rounded_sm()
                                         .bg(rgb(0x3a2f16))
-                                        .text_xs()
+                                        .text_size(px(sm_px))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(0xf9e2af))
                                         .cursor_pointer()
@@ -1934,7 +2050,7 @@ impl FoveaApp {
                                     .bg(rgb(0x182236))
                                     .border_1()
                                     .border_color(rgb(0x32415c))
-                                    .text_xs()
+                                    .text_size(px(sm_px))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(0x61afef))
                                     .cursor_pointer()
@@ -1955,7 +2071,7 @@ impl FoveaApp {
                                     .py_0p5()
                                     .rounded_sm()
                                     .bg(rgb(0x181f2c))
-                                    .text_xs()
+                                    .text_size(px(sm_px))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(0xd4dae6))
                                     .cursor_pointer()
@@ -1972,13 +2088,15 @@ impl FoveaApp {
                                     .py_0p5()
                                     .rounded_sm()
                                     .bg(rgb(0x181f2c))
-                                    .text_xs()
+                                    .text_size(px(sm_px))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(0x7f849c))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgb(0x243044)).text_color(rgb(0xffffff)))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.dock_open = false;
+                                        this.dock_pointer_inside = false;
+                                        this.dock_hover_addr = None;
                                         cx.notify();
                                     }))
                                     .child("«"),
@@ -2050,7 +2168,6 @@ impl FoveaApp {
                 let addr = n.address.clone();
                 let is_active = self.focused_addr.as_deref() == Some(addr.as_str());
                 let st = n.effective_status();
-                let (kind_tag, kind_col) = n.kind_badge();
                 let right_status = if is_active { "ACTIVE" } else { st.label() };
                 let right_col = if is_active {
                     Hsla::from(rgb(0x61afef))
@@ -2090,17 +2207,7 @@ impl FoveaApp {
                                 .gap_2()
                                 .overflow_hidden()
                                 .child(div().size_2().rounded_full().bg(st.color()))
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(rgb(0x171d2b))
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(kind_col)
-                                        .child(kind_tag),
-                                )
+                                .child(render_node_badge(&n, 16.0))
                                 .child(
                                     div()
                                         .text_sm()
@@ -2268,14 +2375,16 @@ impl FoveaApp {
                     .gap_2()
                     .child(cockpit_btn(
                         "empty-pull",
-                        "Pull #1 Left (Tab)",
+                        "Pull #1 Left (Alt+N)",
                         true,
+                        (self.ui_font_px - 1.5).max(11.0),
                         cx.listener(|this, _, _, cx| this.dismiss_and_pull_next(cx)),
                     ))
                     .child(cockpit_btn(
                         "empty-overview",
-                        "Overview Grid (O)",
+                        "Overview Grid (Alt+O)",
                         false,
+                        (self.ui_font_px - 1.5).max(11.0),
                         cx.listener(|this, _, _, cx| {
                             this.overview_mode = true;
                             this.recompute_carousel_targets();

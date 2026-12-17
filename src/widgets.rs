@@ -67,6 +67,7 @@ pub(crate) fn lineage_btn(
     label: String,
     target_addr: String,
     accent: Hsla,
+    font_px: f32,
     cx: &mut Context<FoveaApp>,
 ) -> impl IntoElement {
     div()
@@ -77,7 +78,7 @@ pub(crate) fn lineage_btn(
         .bg(rgb(0x1f2536))
         .border_1()
         .border_color(accent.alpha(0.45))
-        .text_xs()
+        .text_size(px(font_px))
         .text_color(accent)
         .cursor_pointer()
         .hover(|s| s.bg(rgb(0x2a3147)))
@@ -91,6 +92,7 @@ pub(crate) fn cockpit_btn(
     id: &'static str,
     label: impl Into<SharedString>,
     primary: bool,
+    font_px: f32,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
@@ -99,7 +101,7 @@ pub(crate) fn cockpit_btn(
         .py_1p5()
         .rounded_md()
         .cursor_pointer()
-        .text_xs()
+        .text_size(px(font_px))
         .font_weight(if primary {
             gpui::FontWeight::SEMIBOLD
         } else {

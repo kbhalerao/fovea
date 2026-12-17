@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -540,34 +540,51 @@ pub(crate) fn compute_equal_plane_rects(
     stage_w: f32,
     stage_h: f32,
 ) -> Vec<(f32, f32, f32, f32)> {
-    let gap = 12.0_f32;
+    let gap = 16.0_f32;
     match n {
         0 => Vec::new(),
-        1 => vec![(stage_x, stage_y, stage_w, stage_h)],
+        1 => {
+            let (cw, ch) = golden_rect_fit(stage_w, stage_h);
+            let start_x = stage_x + ((stage_w - cw) * 0.5).max(0.0);
+            let start_y = stage_y + ((stage_h - ch) * 0.5).max(0.0);
+            vec![(start_x, start_y, cw, ch)]
+        }
         2 => {
-            let cw = ((stage_w - gap) * 0.5).max(200.0);
+            let max_w = ((stage_w - gap) * 0.5).max(160.0);
+            let max_h = (stage_h * 0.68).max(120.0);
+            let (cw, ch) = golden_rect_fit(max_w, max_h);
+            let total_w = cw * 2.0 + gap;
+            let start_x = stage_x + ((stage_w - total_w) * 0.5).max(0.0);
+            let start_y = stage_y + ((stage_h - ch) * 0.5).max(0.0);
             vec![
-                (stage_x, stage_y, cw, stage_h),
-                (stage_x + cw + gap, stage_y, cw, stage_h),
+                (start_x, start_y, cw, ch),
+                (start_x + cw + gap, start_y, cw, ch),
             ]
         }
-        3 => {
-            let cw = ((stage_w - gap * 2.0) / 3.0).max(160.0);
-            vec![
-                (stage_x, stage_y, cw, stage_h),
-                (stage_x + cw + gap, stage_y, cw, stage_h),
-                (stage_x + (cw + gap) * 2.0, stage_y, cw, stage_h),
-            ]
-        }
-        _ => {
-            let cw = ((stage_w - gap) * 0.5).max(200.0);
-            let ch = ((stage_h - gap) * 0.5).max(140.0);
-            vec![
-                (stage_x, stage_y, cw, ch),
-                (stage_x + cw + gap, stage_y, cw, ch),
-                (stage_x, stage_y + ch + gap, cw, ch),
-                (stage_x + cw + gap, stage_y + ch + gap, cw, ch),
-            ]
+        3 | _ => {
+            let max_w = ((stage_w - gap) * 0.5).max(160.0);
+            let max_h = ((stage_h - gap) * 0.5).max(100.0);
+            let (cw, ch) = golden_rect_fit(max_w, max_h);
+            let total_w = cw * 2.0 + gap;
+            let total_h = ch * 2.0 + gap;
+            let start_x = stage_x + ((stage_w - total_w) * 0.5).max(0.0);
+            let start_y = stage_y + ((stage_h - total_h) * 0.5).max(0.0);
+            if n == 3 {
+                let top_x = stage_x + ((stage_w - cw) * 0.5).max(0.0);
+                let bot_y = start_y + ch + gap;
+                vec![
+                    (top_x, start_y, cw, ch),
+                    (start_x, bot_y, cw, ch),
+                    (start_x + cw + gap, bot_y, cw, ch),
+                ]
+            } else {
+                vec![
+                    (start_x, start_y, cw, ch),
+                    (start_x + cw + gap, start_y, cw, ch),
+                    (start_x, start_y + ch + gap, cw, ch),
+                    (start_x + cw + gap, start_y + ch + gap, cw, ch),
+                ]
+            }
         }
     }
 }
@@ -581,6 +598,7 @@ pub(crate) fn lerp_rect(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32), t: f32
     )
 }
 
+#[cfg(test)]
 pub(crate) fn ring_step_next(ring: &mut Vec<String>, focused: Option<&str>) -> Option<String> {
     if ring.is_empty() {
         return None;
@@ -596,6 +614,7 @@ pub(crate) fn ring_step_next(ring: &mut Vec<String>, focused: Option<&str>) -> O
     ring.first().cloned()
 }
 
+#[cfg(test)]
 pub(crate) fn ring_step_prev(ring: &mut Vec<String>, focused: Option<&str>) -> Option<String> {
     if ring.is_empty() {
         return None;
@@ -613,12 +632,196 @@ pub(crate) fn ring_step_prev(ring: &mut Vec<String>, focused: Option<&str>) -> O
     ring.first().cloned()
 }
 
+pub(crate) fn ring_step_next_skip(
+    ring: &mut Vec<String>,
+    focused: Option<&str>,
+    skip: &HashSet<&str>,
+) -> Option<String> {
+    if ring.is_empty() {
+        return None;
+    }
+    let has_focus = if let Some(f) = focused
+        && let Some(pos) = ring.iter().position(|a| a == f)
+    {
+        ring.rotate_left(pos);
+        true
+    } else {
+        false
+    };
+    let idx_opt = if has_focus {
+        (1..ring.len())
+            .chain(std::iter::once(0))
+            .find(|&i| !skip.contains(ring[i].as_str()))
+    } else {
+        (0..ring.len()).find(|&i| !skip.contains(ring[i].as_str()))
+    };
+    if let Some(idx) = idx_opt {
+        ring.rotate_left(idx);
+        ring.first().cloned()
+    } else {
+        None
+    }
+}
+
+pub(crate) fn ring_step_prev_skip(
+    ring: &mut Vec<String>,
+    focused: Option<&str>,
+    skip: &HashSet<&str>,
+) -> Option<String> {
+    if ring.is_empty() {
+        return None;
+    }
+    let has_focus = if let Some(f) = focused
+        && let Some(pos) = ring.iter().position(|a| a == f)
+    {
+        ring.rotate_left(pos);
+        true
+    } else {
+        false
+    };
+    let idx_opt = if has_focus {
+        (1..ring.len())
+            .rev()
+            .chain(std::iter::once(0))
+            .find(|&i| !skip.contains(ring[i].as_str()))
+    } else {
+        (0..ring.len())
+            .rev()
+            .find(|&i| !skip.contains(ring[i].as_str()))
+    };
+    if let Some(idx) = idx_opt {
+        ring.rotate_left(idx);
+        ring.first().cloned()
+    } else {
+        None
+    }
+}
+
 pub(crate) fn ring_focus(ring: &mut Vec<String>, addr: &str) {
     if let Some(pos) = ring.iter().position(|a| a == addr) {
         ring.rotate_left(pos);
     } else {
         ring.insert(0, addr.to_string());
     }
+}
+
+pub(crate) const PHI: f32 = 1.618_034;
+
+pub(crate) fn golden_rect_fit(max_w: f32, max_h: f32) -> (f32, f32) {
+    let mw = max_w.max(1.0);
+    let mh = max_h.max(1.0);
+    let w_from_h = mh * PHI;
+    if w_from_h <= mw {
+        (w_from_h, mh)
+    } else {
+        (mw, mw / PHI)
+    }
+}
+
+pub(crate) fn golden_fovea_size(vw: f32, vh: f32) -> (f32, f32) {
+    let max_h = ((vh - 150.0) * 0.78).clamp(320.0, 1140.0);
+    let max_w = ((vw - 120.0) * 0.62).clamp(520.0, 1850.0);
+    golden_rect_fit(max_w, max_h)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HierarchyRow {
+    pub(crate) address: String,
+    pub(crate) depth: usize,
+    pub(crate) is_last: bool,
+}
+
+pub(crate) fn flatten_session_hierarchy(nodes: &[CarouselNode]) -> Vec<HierarchyRow> {
+    let sessions: Vec<&CarouselNode> = nodes.iter().filter(|n| !n.is_chrome()).collect();
+    if sessions.is_empty() {
+        return Vec::new();
+    }
+    let live_addrs: HashSet<&str> = sessions.iter().map(|n| n.address.as_str()).collect();
+    let by_addr: HashMap<&str, &CarouselNode> =
+        sessions.iter().map(|n| (n.address.as_str(), *n)).collect();
+
+    let status_rank = |st: EffectiveStatus| -> u8 {
+        match st {
+            EffectiveStatus::Waiting => 0,
+            EffectiveStatus::Working => 1,
+            EffectiveStatus::Done => 2,
+        }
+    };
+    let cmp_nodes = |a: &str, b: &str| {
+        let na = by_addr[a];
+        let nb = by_addr[b];
+        status_rank(na.effective_status())
+            .cmp(&status_rank(nb.effective_status()))
+            .then_with(|| {
+                na.label
+                    .to_ascii_lowercase()
+                    .cmp(&nb.label.to_ascii_lowercase())
+            })
+            .then_with(|| na.address.cmp(&nb.address))
+    };
+
+    let mut children_map: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut roots: Vec<&str> = Vec::new();
+    for s in &sessions {
+        if let Some(p) = s.parent.as_deref()
+            && p != s.address.as_str()
+            && live_addrs.contains(p)
+        {
+            children_map
+                .entry(p)
+                .or_default()
+                .push(s.address.as_str());
+        } else {
+            roots.push(s.address.as_str());
+        }
+    }
+    roots.sort_by(|a, b| cmp_nodes(a, b));
+    for list in children_map.values_mut() {
+        list.sort_by(|a, b| cmp_nodes(a, b));
+    }
+
+    fn visit<'a>(
+        addr: &'a str,
+        depth: usize,
+        is_last: bool,
+        children_map: &HashMap<&'a str, Vec<&'a str>>,
+        visited: &mut HashSet<&'a str>,
+        out: &mut Vec<HierarchyRow>,
+    ) {
+        if !visited.insert(addr) {
+            return;
+        }
+        out.push(HierarchyRow {
+            address: addr.to_string(),
+            depth,
+            is_last,
+        });
+        if let Some(kids) = children_map.get(addr) {
+            let n = kids.len();
+            for (i, &child) in kids.iter().enumerate() {
+                visit(child, depth + 1, i + 1 == n, children_map, visited, out);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(sessions.len());
+    let mut visited: HashSet<&str> = HashSet::new();
+    let n_roots = roots.len();
+    for (i, r) in roots.into_iter().enumerate() {
+        visit(r, 0, i + 1 == n_roots, &children_map, &mut visited, &mut out);
+    }
+    // Any nodes inside disconnected parent cycles fall back as depth-0 roots
+    let mut leftovers: Vec<&str> = sessions
+        .iter()
+        .map(|s| s.address.as_str())
+        .filter(|a| !visited.contains(a))
+        .collect();
+    leftovers.sort_by(|a, b| cmp_nodes(a, b));
+    let n_left = leftovers.len();
+    for (i, r) in leftovers.into_iter().enumerate() {
+        visit(r, 0, i + 1 == n_left, &children_map, &mut visited, &mut out);
+    }
+    out
 }
 
 pub(crate) fn ring_promote_next(ring: &mut Vec<String>, addr: &str, focused: Option<&str>) {
@@ -685,24 +888,40 @@ mod tests {
     #[test]
     fn equal_plane_rects_cover_zero_to_four_panes() {
         assert!(compute_equal_plane_rects(0, 0.0, 0.0, 1000.0, 800.0).is_empty());
-        let r1 = compute_equal_plane_rects(1, 10.0, 20.0, 1000.0, 800.0);
-        assert_eq!(r1, vec![(10.0, 20.0, 1000.0, 800.0)]);
 
-        let r2 = compute_equal_plane_rects(2, 0.0, 0.0, 1012.0, 800.0);
+        let r1 = compute_equal_plane_rects(1, 10.0, 20.0, 1600.0, 900.0);
+        assert_eq!(r1.len(), 1);
+        assert!((r1[0].2 / r1[0].3 - PHI).abs() < 1e-3);
+
+        // 2 pinned: side-by-side golden-ratio cards, shorter than stage_h
+        let r2 = compute_equal_plane_rects(2, 0.0, 0.0, 2000.0, 1000.0);
         assert_eq!(r2.len(), 2);
-        assert!((r2[0].2 - 500.0).abs() < 1e-3);
-        assert!((r2[1].0 - 512.0).abs() < 1e-3);
+        assert!((r2[0].1 - r2[1].1).abs() < 1e-3);
+        assert!(r2[1].0 > r2[0].0 + r2[0].2);
+        assert!((r2[0].2 - r2[1].2).abs() < 1e-3 && (r2[0].3 - r2[1].3).abs() < 1e-3);
+        assert!((r2[0].2 / r2[0].3 - PHI).abs() < 1e-3);
+        assert!(r2[0].3 < 1000.0 - 100.0);
 
-        let r3 = compute_equal_plane_rects(3, 0.0, 0.0, 924.0, 800.0);
+        // 3 pinned: centered triangle (1 above, 2 below), all identical golden-ratio size
+        let r3 = compute_equal_plane_rects(3, 0.0, 0.0, 2000.0, 1000.0);
         assert_eq!(r3.len(), 3);
-        assert!((r3[0].2 - 300.0).abs() < 1e-3);
+        for rect in &r3 {
+            assert!((rect.2 - r3[0].2).abs() < 1e-3 && (rect.3 - r3[0].3).abs() < 1e-3);
+            assert!((rect.2 / rect.3 - PHI).abs() < 1e-3);
+        }
+        assert!(r3[0].0 > r3[1].0 && r3[0].0 < r3[2].0);
+        assert!((r3[1].1 - r3[2].1).abs() < 1e-3 && r3[1].1 > r3[0].1 + r3[0].3);
 
-        let r4 = compute_equal_plane_rects(4, 0.0, 0.0, 1012.0, 812.0);
+        // 4 pinned: 2x2 equal golden-ratio quadrants
+        let r4 = compute_equal_plane_rects(4, 0.0, 0.0, 2000.0, 1000.0);
         assert_eq!(r4.len(), 4);
-        assert!((r4[0].2 - 500.0).abs() < 1e-3);
-        assert!((r4[0].3 - 400.0).abs() < 1e-3);
-        assert!((r4[3].0 - 512.0).abs() < 1e-3);
-        assert!((r4[3].1 - 412.0).abs() < 1e-3);
+        for rect in &r4 {
+            assert!((rect.2 - r4[0].2).abs() < 1e-3 && (rect.3 - r4[0].3).abs() < 1e-3);
+            assert!((rect.2 / rect.3 - PHI).abs() < 1e-3);
+        }
+        assert!((r4[0].1 - r4[1].1).abs() < 1e-3);
+        assert!((r4[2].1 - r4[3].1).abs() < 1e-3 && r4[2].1 > r4[0].1 + r4[0].3);
+        assert!((r4[0].0 - r4[2].0).abs() < 1e-3 && (r4[1].0 - r4[3].0).abs() < 1e-3);
     }
 
     #[test]
@@ -776,5 +995,90 @@ mod tests {
         // Promoting the currently focused node is a no-op
         ring_promote_next(&mut ring, "c", Some("c"));
         assert_eq!(ring, vec!["c", "a", "d", "b"]);
+    }
+
+    #[test]
+    fn golden_rect_and_fovea_size_maintain_phi_ratio() {
+        let (w1, h1) = golden_rect_fit(1600.0, 900.0);
+        assert!((w1 / h1 - PHI).abs() < 1e-4);
+        assert!(w1 <= 1600.0 + 1e-3 && h1 <= 900.0 + 1e-3);
+
+        let (w2, h2) = golden_rect_fit(800.0, 1000.0);
+        assert!((w2 / h2 - PHI).abs() < 1e-4);
+        assert!((w2 - 800.0).abs() < 1e-3);
+
+        let (fw, fh) = golden_fovea_size(3840.0, 2160.0);
+        assert!((fw / fh - PHI).abs() < 1e-4);
+        assert!(fw <= 1850.0 + 1e-3 && fh <= 1140.0 + 1e-3);
+    }
+
+    #[test]
+    fn flatten_session_hierarchy_orders_parents_children_and_survives_cycles() {
+        let mut root = make_term_node("t1", Some("working"));
+        let mut child = make_term_node("t2", Some("done"));
+        child.parent = Some("t1".to_string());
+        let mut grandchild = make_term_node("t3", Some("waiting"));
+        grandchild.parent = Some("t2".to_string());
+        let mut orphan = make_term_node("t4", Some("waiting"));
+        orphan.parent = Some("missing".to_string());
+
+        let rows = flatten_session_hierarchy(&[grandchild, child, orphan, root.clone()]);
+        assert_eq!(
+            rows,
+            vec![
+                HierarchyRow {
+                    address: "t4".into(),
+                    depth: 0,
+                    is_last: false,
+                },
+                HierarchyRow {
+                    address: "t1".into(),
+                    depth: 0,
+                    is_last: true,
+                },
+                HierarchyRow {
+                    address: "t2".into(),
+                    depth: 1,
+                    is_last: true,
+                },
+                HierarchyRow {
+                    address: "t3".into(),
+                    depth: 2,
+                    is_last: true,
+                },
+            ]
+        );
+
+        // Disconnected 2-node parent cycle must not loop or drop items
+        root.parent = Some("t_cyc".to_string());
+        let mut cyc = make_term_node("t_cyc", Some("done"));
+        cyc.parent = Some("t1".to_string());
+        let cyc_rows = flatten_session_hierarchy(&[root, cyc]);
+        assert_eq!(cyc_rows.len(), 2);
+    }
+
+    #[test]
+    fn ring_step_skip_avoids_other_pinned_items_both_directions() {
+        let mut ring = vec!["a".into(), "b".into(), "c".into(), "d".into()];
+        let skip: HashSet<&str> = ["c"].into_iter().collect();
+
+        let next = ring_step_next_skip(&mut ring, Some("a"), &skip);
+        assert_eq!(next.as_deref(), Some("b"));
+
+        let next2 = ring_step_next_skip(&mut ring, Some("b"), &skip);
+        assert_eq!(next2.as_deref(), Some("d"));
+
+        let prev = ring_step_prev_skip(&mut ring, Some("d"), &skip);
+        assert_eq!(prev.as_deref(), Some("b"));
+
+        let prev2 = ring_step_prev_skip(&mut ring, Some("b"), &skip);
+        assert_eq!(prev2.as_deref(), Some("a"));
+
+        // When every card except focused is in skip, stays on focused if unskipped
+        let all_others: HashSet<&str> = ["b", "c", "d"].into_iter().collect();
+        assert_eq!(
+            ring_step_next_skip(&mut ring, Some("a"), &all_others).as_deref(),
+            Some("a")
+        );
     }
 }

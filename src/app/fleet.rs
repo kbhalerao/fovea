@@ -8,13 +8,13 @@ use gpui::{Context, Point, Pixels, SharedString, Window, point};
 use crate::{
     actions::*,
     carousel::{
-        Camera, CarouselNode, EffectiveStatus, FocusMode, NodeOrigin, PriorityRank, RING_CENTER_Z,
-        cylinder_plane_corners, lerp_f32, lerp_pt, point_in_quad, rank_session, ring_focus,
-        ring_promote_next, ring_step_next, ring_step_prev, wrap_angle, wrap_angle_diff,
+        Camera, CarouselNode, EffectiveStatus, FocusMode, NodeOrigin, PHI, PriorityRank,
+        RING_CENTER_Z, cylinder_plane_corners, golden_fovea_size, golden_rect_fit, lerp_f32,
+        lerp_pt, point_in_quad, rank_session, ring_focus, ring_promote_next, ring_step_next_skip,
+        ring_step_prev_skip, wrap_angle, wrap_angle_diff,
     },
     chrome_bridge::{ChromeCommand, ChromeTab, match_related_tabs, truncate_chars, url_host},
     herdr::{HcLsOutput, fetch_hc_ls},
-    state::save_persisted_state,
 };
 
 use super::FoveaApp;
@@ -66,18 +66,34 @@ impl FoveaApp {
     }
 
     pub(crate) fn active_peek_addr(&self) -> Option<String> {
-        if self.overview_mode || self.curtain_down {
-            return None;
-        }
-        let hover = self.dock_hover_addr.as_deref()?;
-        if !self.nodes.iter().any(|n| n.address == hover) {
+        if self.overview_mode || self.curtain_down || !self.dock_pointer_inside {
             return None;
         }
         let base = self.base_plane_addrs();
-        if base.len() >= 4 || base.iter().any(|a| a == hover) {
+        if base.len() >= 4 {
             return None;
         }
-        Some(hover.to_string())
+        let candidate = self
+            .dock_hover_addr
+            .as_deref()
+            .filter(|a| self.nodes.iter().any(|n| n.address == *a) && !base.iter().any(|b| b == *a))
+            .map(str::to_string)
+            .or_else(|| {
+                self.last_peek_addr
+                    .as_deref()
+                    .filter(|a| {
+                        self.nodes.iter().any(|n| n.address == *a)
+                            && !base.iter().any(|b| b == *a)
+                    })
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                self.ring_order
+                    .iter()
+                    .find(|a| !base.contains(a))
+                    .cloned()
+            })?;
+        Some(candidate)
     }
 
     pub(crate) fn toggle_pin(&mut self, addr: String, cx: &mut Context<Self>) {
@@ -482,7 +498,14 @@ impl FoveaApp {
             node.queue_pos = (!is_right).then_some(k + 1);
 
             let frontness = 0.5 + 0.5 * th.cos();
-            let base_elev = 148.0 + (1.0 - th.cos()) * 42.0;
+            let backness = (1.0 - th.cos()) * 0.5;
+            let hash_nib = (node
+                .address
+                .bytes()
+                .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32))
+                % 17) as f32
+                - 8.0;
+            let base_elev = 115.0 + backness * 210.0 + hash_nib;
             let (base_r, base_opacity) = if !is_right {
                 let clears_tau = node.rank.urgency >= tau;
                 let r = if clears_tau {
@@ -633,6 +656,7 @@ impl FoveaApp {
         let same_addr = self.focused_addr.as_deref() == Some(addr.as_str());
         self.focused_addr = Some(addr.clone());
         self.dock_hover_addr = None;
+        self.dock_pointer_inside = false;
         self.last_peek_addr = None;
         self.peek_t = 0.0;
         self.peek_vel = 0.0;
@@ -662,23 +686,44 @@ impl FoveaApp {
     pub(crate) fn dismiss_and_pull_next(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
         self.sync_ring_order();
-        if let Some(cur) = self.focused_addr.clone()
-            && self.ring_order.len() > 1
-            && let Some(node) = self.nodes.iter_mut().find(|n| n.address == cur)
-        {
-            node.simulated_waiting = false;
-            node.waiting_since = None;
-            node.dismissed_at = Some((now, node.turn, node.raw_status.clone()));
-            // Launch the outgoing pane directly from dead-center out toward the right arc
-            node.theta = 0.0;
-            node.theta_vel = 1.15;
-            node.radius = 520.0;
-            node.opacity = 0.94;
-        }
+        let cur_opt = self.focused_addr.clone();
+        let pinned_slot = cur_opt
+            .as_deref()
+            .and_then(|c| self.pinned_addrs.iter().position(|a| a == c));
+        let other_pinned: HashSet<String> = self
+            .pinned_addrs
+            .iter()
+            .filter(|a| Some(a.as_str()) != cur_opt.as_deref())
+            .cloned()
+            .collect();
+        let skip_refs: HashSet<&str> = other_pinned.iter().map(String::as_str).collect();
 
-        if let Some(next_addr) =
-            ring_step_next(&mut self.ring_order, self.focused_addr.as_deref())
-        {
+        let next_opt = ring_step_next_skip(
+            &mut self.ring_order,
+            cur_opt.as_deref(),
+            &skip_refs,
+        );
+
+        if let Some(next_addr) = next_opt {
+            if let Some(cur) = cur_opt
+                && cur != next_addr
+                && let Some(node) = self.nodes.iter_mut().find(|n| n.address == cur)
+            {
+                node.simulated_waiting = false;
+                node.waiting_since = None;
+                node.dismissed_at = Some((now, node.turn, node.raw_status.clone()));
+                if pinned_slot.is_none() {
+                    // Launch the outgoing pane directly from dead-center out toward the right arc
+                    node.theta = 0.0;
+                    node.theta_vel = 1.15;
+                    node.radius = 520.0;
+                    node.opacity = 0.94;
+                }
+            }
+
+            if let Some(slot_idx) = pinned_slot {
+                self.pinned_addrs[slot_idx] = next_addr.clone();
+            }
             self.focus_session(next_addr, cx);
         } else {
             self.focused_addr = None;
@@ -689,23 +734,44 @@ impl FoveaApp {
 
     pub(crate) fn recall_dismissed(&mut self, cx: &mut Context<Self>) {
         self.sync_ring_order();
-        if let Some(cur) = self.focused_addr.clone()
-            && self.ring_order.len() > 1
-            && let Some(node) = self.nodes.iter_mut().find(|n| n.address == cur)
-        {
-            node.dismissed_at = None;
-            // Rotate the current pane cleanly back toward the left arc
-            node.theta = 0.0;
-            node.theta_vel = -1.15;
-            node.radius = 520.0;
-            node.opacity = 0.94;
-        }
+        let cur_opt = self.focused_addr.clone();
+        let pinned_slot = cur_opt
+            .as_deref()
+            .and_then(|c| self.pinned_addrs.iter().position(|a| a == c));
+        let other_pinned: HashSet<String> = self
+            .pinned_addrs
+            .iter()
+            .filter(|a| Some(a.as_str()) != cur_opt.as_deref())
+            .cloned()
+            .collect();
+        let skip_refs: HashSet<&str> = other_pinned.iter().map(String::as_str).collect();
 
-        if let Some(prev_addr) =
-            ring_step_prev(&mut self.ring_order, self.focused_addr.as_deref())
-        {
+        let prev_opt = ring_step_prev_skip(
+            &mut self.ring_order,
+            cur_opt.as_deref(),
+            &skip_refs,
+        );
+
+        if let Some(prev_addr) = prev_opt {
+            if let Some(cur) = cur_opt
+                && cur != prev_addr
+                && let Some(node) = self.nodes.iter_mut().find(|n| n.address == cur)
+            {
+                node.dismissed_at = None;
+                if pinned_slot.is_none() {
+                    // Rotate the current pane cleanly back toward the left arc
+                    node.theta = 0.0;
+                    node.theta_vel = -1.15;
+                    node.radius = 520.0;
+                    node.opacity = 0.94;
+                }
+            }
+
             if let Some(node) = self.nodes.iter_mut().find(|n| n.address == prev_addr) {
                 node.dismissed_at = None;
+            }
+            if let Some(slot_idx) = pinned_slot {
+                self.pinned_addrs[slot_idx] = prev_addr.clone();
             }
             self.focus_session(prev_addr, cx);
         }
@@ -779,7 +845,7 @@ impl FoveaApp {
         if let Some(peek) = self.active_peek_addr() {
             self.last_peek_addr = Some(peek);
         }
-        let peek_target = if self.active_peek_addr().is_some() {
+        let peek_target = if self.dock_pointer_inside && self.active_peek_addr().is_some() {
             1.0
         } else {
             0.0
@@ -855,12 +921,12 @@ impl FoveaApp {
                 moving = true;
             }
 
-            // Compute projected 3D trapezoid and resting slot quad
+            // Compute projected 3D trapezoid and resting slot quad (golden ratio 243:150 ≈ φ)
             let is_focused = self.focused_addr.as_deref() == Some(node.address.as_str());
             let corners_3d =
-                cylinder_plane_corners(node.theta, node.radius, node.elev_y, 230.0, 150.0);
+                cylinder_plane_corners(node.theta, node.radius, node.elev_y, 243.0, 150.0);
             let rest_corners_3d =
-                cylinder_plane_corners(node.rest_theta, node.rest_radius, node.rest_elev_y, 230.0, 150.0);
+                cylinder_plane_corners(node.rest_theta, node.rest_radius, node.rest_elev_y, 243.0, 150.0);
             let mut cyl_quad = [point(0.0, 0.0); 4];
             let mut rest_quad = [point(0.0, 0.0); 4];
             for i in 0..4 {
@@ -999,11 +1065,56 @@ impl FoveaApp {
         self.refresh_now(cx);
     }
 
+    pub(crate) fn on_toggle_settings(
+        &mut self,
+        _: &ToggleSettings,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_open = !self.settings_open;
+        if self.settings_open {
+            self.quick_find_open = false;
+            self.trm_open = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn on_toggle_dock(
+        &mut self,
+        _: &ToggleDock,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dock_open = !self.dock_open;
+        if !self.dock_open {
+            self.dock_pointer_inside = false;
+            self.dock_hover_addr = None;
+        }
+        self.sync_live_screen_target();
+        self.recompute_carousel_targets();
+        cx.notify();
+    }
+
+    pub(crate) fn on_unpin_all(
+        &mut self,
+        _: &UnpinAll,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.unpin_all(cx);
+    }
+
     pub(crate) fn clamp_panel_size(&mut self) {
         let w = f32::from(self.viewport.width).max(800.0);
         let h = f32::from(self.viewport.height).max(560.0);
-        self.panel_w = self.panel_w.clamp(360.0, (w - 80.0).max(400.0));
-        self.panel_h = self.panel_h.clamp(260.0, (h - 110.0).max(300.0));
+        let max_w = (w - 80.0).max(420.0);
+        let max_h = (h - 130.0).max(300.0);
+        let (gw, gh) = golden_rect_fit(
+            self.panel_w.clamp(420.0, max_w),
+            self.panel_h.clamp(260.0, max_h),
+        );
+        self.panel_w = gw;
+        self.panel_h = gh;
     }
 
     pub(crate) fn set_focus_mode(&mut self, mode: FocusMode, cx: &mut Context<Self>) {
@@ -1012,11 +1123,11 @@ impl FoveaApp {
         cx.notify();
     }
 
-    pub(crate) fn adjust_fovea_size(&mut self, dw: f32, dh: f32, cx: &mut Context<Self>) {
-        self.panel_w += dw;
-        self.panel_h += dh;
+    pub(crate) fn adjust_fovea_size(&mut self, dw: f32, _dh: f32, cx: &mut Context<Self>) {
+        self.panel_w = (self.panel_w + dw).max(420.0);
+        self.panel_h = self.panel_w / PHI;
         self.clamp_panel_size();
-        save_persisted_state(self.panel_w, self.panel_h, Some(self.mono_font_family.as_ref()));
+        self.persist_state();
         self.recompute_carousel_targets();
         cx.notify();
     }
@@ -1024,18 +1135,21 @@ impl FoveaApp {
     pub(crate) fn cycle_fovea_preset(&mut self, cx: &mut Context<Self>) {
         let w = f32::from(self.viewport.width).max(800.0);
         let h = f32::from(self.viewport.height).max(560.0);
-        if self.panel_w < w * 0.55 {
-            self.panel_w = w * 0.68;
-            self.panel_h = h * 0.70;
-        } else if self.panel_w < w * 0.86 {
-            self.panel_w = w * 0.94;
-            self.panel_h = h - 120.0;
+        let (std_w, std_h) = golden_fovea_size(w, h);
+        let (wide_w, wide_h) = golden_rect_fit((w * 0.80).max(520.0), (h - 140.0).max(340.0));
+        let (compact_w, compact_h) = golden_rect_fit((w * 0.44).max(460.0), (h * 0.52).max(290.0));
+        if self.panel_w < std_w - 40.0 {
+            self.panel_w = std_w;
+            self.panel_h = std_h;
+        } else if self.panel_w < wide_w - 40.0 {
+            self.panel_w = wide_w;
+            self.panel_h = wide_h;
         } else {
-            self.panel_w = w * 0.48;
-            self.panel_h = h * 0.60;
+            self.panel_w = compact_w;
+            self.panel_h = compact_h;
         }
         self.clamp_panel_size();
-        save_persisted_state(self.panel_w, self.panel_h, Some(self.mono_font_family.as_ref()));
+        self.persist_state();
         self.recompute_carousel_targets();
         cx.notify();
     }
@@ -1061,7 +1175,7 @@ impl FoveaApp {
         let next = choices[(cur_idx + 1) % choices.len()];
         self.mono_font_family = SharedString::from(next.to_string());
         self.font_initialized = true;
-        save_persisted_state(self.panel_w, self.panel_h, Some(next));
+        self.persist_state();
         self.send_feedback = Some((format!("Font: {next}").into(), Instant::now()));
         cx.notify();
     }
