@@ -1,0 +1,674 @@
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+use gpui::{Hsla, Point, Rgba, SharedString, point, rgb};
+
+use crate::{
+    chrome_bridge::{ChromeTab, truncate_chars, url_host},
+    herdr::HcTerminal,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EffectiveStatus {
+    Waiting,
+    Working,
+    Done,
+}
+
+impl EffectiveStatus {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Working => "working",
+            Self::Done => "done",
+        }
+    }
+
+    pub(crate) fn color(self) -> Hsla {
+        match self {
+            Self::Waiting => rgb(0xfab387).into(),
+            Self::Working => rgb(0x74c7ec).into(),
+            Self::Done => rgb(0x7f849c).into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FocusMode {
+    DeepFocus,
+    Flow,
+    PollStack,
+}
+
+impl FocusMode {
+    pub(crate) const ALL: [Self; 3] = [Self::DeepFocus, Self::Flow, Self::PollStack];
+
+    pub(crate) fn threshold(self) -> f32 {
+        match self {
+            Self::DeepFocus => 0.90,
+            Self::Flow => 0.65,
+            Self::PollStack => 0.25,
+        }
+    }
+
+    pub(crate) fn short_label(self) -> &'static str {
+        match self {
+            Self::DeepFocus => "Alt+1: Deep 0.90",
+            Self::Flow => "Alt+2: Flow 0.65",
+            Self::PollStack => "Alt+3: Poll 0.25",
+        }
+    }
+
+    pub(crate) fn accent(self) -> Hsla {
+        match self {
+            Self::DeepFocus => rgb(0xfab387).into(),
+            Self::Flow => rgb(0x89b4fa).into(),
+            Self::PollStack => rgb(0xa6e3a1).into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResizeEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    BottomRight,
+    BottomLeft,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PriorityRank {
+    pub(crate) urgency: f32,
+    pub(crate) score: f32,
+    pub(crate) reason: SharedString,
+}
+
+// ---------------------------------------------------------------------------
+// 3D Geometry & Projection
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Vec3 {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) z: f32,
+}
+
+impl Vec3 {
+    pub(crate) const fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Camera {
+    pub(crate) y: f32,
+    pub(crate) z: f32,
+    pub(crate) focal: f32,
+    pub(crate) horizon_y: f32,
+    pub(crate) viewport_w: f32,
+}
+
+pub(crate) const RING_CENTER_Z: f32 = 1080.0;
+
+pub(crate) fn wrap_angle(mut a: f32) -> f32 {
+    let pi = std::f32::consts::PI;
+    let tau = std::f32::consts::TAU;
+    while a > pi {
+        a -= tau;
+    }
+    while a < -pi {
+        a += tau;
+    }
+    a
+}
+
+pub(crate) fn wrap_angle_diff(d: f32) -> f32 {
+    wrap_angle(d)
+}
+
+impl Camera {
+    pub(crate) fn for_viewport(w: f32, h: f32) -> Self {
+        Self {
+            y: 235.0,
+            z: -260.0,
+            focal: w * 0.72,
+            horizon_y: h * 0.43,
+            viewport_w: w,
+        }
+    }
+
+    pub(crate) fn project(&self, p: Vec3) -> Option<Point<f32>> {
+        let dz = p.z - self.z;
+        if dz <= 30.0 {
+            return None;
+        }
+        let scale = self.focal / dz;
+        Some(point(
+            self.viewport_w * 0.5 + p.x * scale,
+            self.horizon_y - (p.y - self.y) * scale,
+        ))
+    }
+
+    pub(crate) fn world_pos_on_cylinder(theta: f32, radius: f32, y_center: f32) -> Vec3 {
+        Vec3::new(
+            radius * theta.sin(),
+            y_center,
+            RING_CENTER_Z - radius * theta.cos(),
+        )
+    }
+}
+
+/// Returns `[TL, TR, BR, BL]` in 3D space for a rectangular window arranged on the
+/// 360-degree circular ring centered at `(0, 0, RING_CENTER_Z)`, angled toward the viewer.
+pub(crate) fn cylinder_plane_corners(
+    theta: f32,
+    radius: f32,
+    y_center: f32,
+    plane_w: f32,
+    plane_h: f32,
+) -> [Vec3; 4] {
+    let cx = radius * theta.sin();
+    let cz = RING_CENTER_Z - radius * theta.cos();
+
+    // Face back toward camera position (0, *, -260)
+    let vz = cz + 260.0;
+    let vx = cx;
+    let len = (vx * vx + vz * vz).sqrt().max(1.0);
+    let ux = vz / len;
+    let uz = -vx / len;
+
+    let hw = plane_w * 0.5;
+    let hh = plane_h * 0.5;
+
+    [
+        Vec3::new(cx - ux * hw, y_center + hh, cz - uz * hw),
+        Vec3::new(cx + ux * hw, y_center + hh, cz + uz * hw),
+        Vec3::new(cx + ux * hw, y_center - hh, cz + uz * hw),
+        Vec3::new(cx - ux * hw, y_center - hh, cz - uz * hw),
+    ]
+}
+
+pub(crate) fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+pub(crate) fn lerp_pt(a: Point<f32>, b: Point<f32>, t: f32) -> Point<f32> {
+    point(lerp_f32(a.x, b.x, t), lerp_f32(a.y, b.y, t))
+}
+
+pub(crate) fn bilerp_quad(q: &[Point<f32>; 4], u: f32, v: f32) -> Point<f32> {
+    let top = lerp_pt(q[0], q[1], u);
+    let bot = lerp_pt(q[3], q[2], u);
+    lerp_pt(top, bot, v)
+}
+
+pub(crate) fn point_in_quad(p: Point<f32>, q: &[Point<f32>; 4]) -> bool {
+    let mut sign = 0.0_f32;
+    for i in 0..4 {
+        let a = q[i];
+        let b = q[(i + 1) % 4];
+        let cross = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+        if cross.abs() > 0.001 {
+            if sign == 0.0 {
+                sign = cross;
+            } else if sign * cross < 0.0 {
+                return false;
+            }
+        }
+    }
+    sign != 0.0
+}
+
+// ---------------------------------------------------------------------------
+// Carousel Node & Local Decision Ranker
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub(crate) enum NodeOrigin {
+    Herdr,
+    Chrome(ChromeTab),
+}
+
+#[derive(Clone)]
+pub(crate) struct CarouselNode {
+    pub(crate) address: String,
+    pub(crate) origin: NodeOrigin,
+    pub(crate) label: SharedString,
+    pub(crate) agent: SharedString,
+    pub(crate) workspace: SharedString,
+    pub(crate) cwd: SharedString,
+    pub(crate) machine: SharedString,
+    pub(crate) parent: Option<String>,
+    pub(crate) raw_status: Option<String>,
+    pub(crate) turn: u64,
+    pub(crate) labels: HashMap<String, String>,
+
+    // Attention & dismissal state
+    pub(crate) simulated_waiting: bool,
+    pub(crate) waiting_since: Option<Instant>,
+    pub(crate) dismissed_at: Option<(Instant, u64, Option<String>)>,
+
+    // Cylindrical spring state
+    pub(crate) theta: f32,
+    pub(crate) theta_vel: f32,
+    pub(crate) target_theta: f32,
+    pub(crate) rest_theta: f32,
+
+    pub(crate) radius: f32,
+    pub(crate) radius_vel: f32,
+    pub(crate) target_radius: f32,
+    pub(crate) rest_radius: f32,
+
+    pub(crate) elev_y: f32,
+    pub(crate) elev_vel: f32,
+    pub(crate) target_elev_y: f32,
+    pub(crate) rest_elev_y: f32,
+
+    pub(crate) opacity: f32,
+    pub(crate) target_opacity: f32,
+
+    // Computed each frame for rendering + hit testing
+    pub(crate) rank: PriorityRank,
+    pub(crate) queue_pos: Option<usize>, // 1 = #1 Next on viewer left
+    pub(crate) is_dismissed_side: bool,
+    pub(crate) rendered_quad: [Point<f32>; 4],
+    pub(crate) base_quad: [Point<f32>; 4],
+    pub(crate) overview_quad: [Point<f32>; 4],
+    pub(crate) depth_z: f32,
+}
+
+impl CarouselNode {
+    pub(crate) fn from_terminal(term: HcTerminal, theta: f32, radius: f32) -> Self {
+        let machine: SharedString = term
+            .address
+            .split_once('/')
+            .map(|(m, _)| m.to_string())
+            .unwrap_or_else(|| "local".to_string())
+            .into();
+
+        let label: SharedString = term
+            .name
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                term.where_field
+                    .as_deref()
+                    .and_then(|w| w.split(" / ").next())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| term.address.clone())
+            })
+            .into();
+
+        let waiting_since = is_waiting_str(term.status.as_deref()).then(Instant::now);
+
+        Self {
+            address: term.address,
+            origin: NodeOrigin::Herdr,
+            label,
+            agent: term.agent.unwrap_or_else(|| "shell".to_string()).into(),
+            workspace: term.where_field.unwrap_or_else(|| "—".to_string()).into(),
+            cwd: term.cwd.unwrap_or_else(|| "—".to_string()).into(),
+            machine,
+            parent: term.parent,
+            raw_status: term.status,
+            turn: term.turn,
+            labels: term.labels,
+            simulated_waiting: false,
+            waiting_since,
+            dismissed_at: None,
+            theta,
+            theta_vel: 0.0,
+            target_theta: theta,
+            rest_theta: theta,
+            radius,
+            radius_vel: 0.0,
+            target_radius: radius,
+            rest_radius: radius,
+            elev_y: 130.0,
+            elev_vel: 0.0,
+            target_elev_y: 130.0,
+            rest_elev_y: 130.0,
+            opacity: 0.3,
+            target_opacity: 0.3,
+            rank: PriorityRank {
+                urgency: 0.2,
+                score: 0.0,
+                reason: "".into(),
+            },
+            queue_pos: None,
+            is_dismissed_side: false,
+            rendered_quad: [point(0.0, 0.0); 4],
+            base_quad: [point(0.0, 0.0); 4],
+            overview_quad: [point(0.0, 0.0); 4],
+            depth_z: radius,
+        }
+    }
+
+    pub(crate) fn from_chrome_tab(tab: ChromeTab, theta: f32, radius: f32) -> Self {
+        let host = url_host(&tab.url);
+        let raw_title = if tab.title.is_empty() {
+            tab.url.clone()
+        } else {
+            tab.title.clone()
+        };
+        let label: SharedString = truncate_chars(&raw_title, 34).into();
+        let address = format!("tab:{}", tab.id);
+
+        Self {
+            address,
+            origin: NodeOrigin::Chrome(tab.clone()),
+            label,
+            agent: "chrome-tab".into(),
+            workspace: host.into(),
+            cwd: tab.url.into(),
+            machine: "chrome".into(),
+            parent: None,
+            raw_status: None,
+            turn: 0,
+            labels: HashMap::new(),
+            simulated_waiting: false,
+            waiting_since: None,
+            dismissed_at: None,
+            theta,
+            theta_vel: 0.0,
+            target_theta: theta,
+            rest_theta: theta,
+            radius,
+            radius_vel: 0.0,
+            target_radius: radius,
+            rest_radius: radius,
+            elev_y: 130.0,
+            elev_vel: 0.0,
+            target_elev_y: 130.0,
+            rest_elev_y: 130.0,
+            opacity: 0.38,
+            target_opacity: 0.38,
+            rank: PriorityRank {
+                urgency: 0.32,
+                score: 18.0,
+                reason: "open tab".into(),
+            },
+            queue_pos: None,
+            is_dismissed_side: false,
+            rendered_quad: [point(0.0, 0.0); 4],
+            base_quad: [point(0.0, 0.0); 4],
+            overview_quad: [point(0.0, 0.0); 4],
+            depth_z: radius,
+        }
+    }
+
+    pub(crate) fn is_chrome(&self) -> bool {
+        matches!(self.origin, NodeOrigin::Chrome(_))
+    }
+
+    pub(crate) fn accent_color(&self) -> Hsla {
+        match self.origin {
+            NodeOrigin::Chrome(_) => rgb(0x94e2d5).into(),
+            NodeOrigin::Herdr => self.effective_status().color(),
+        }
+    }
+
+    pub(crate) fn kind_badge(&self) -> (&'static str, Rgba) {
+        if self.is_chrome() {
+            return ("CHROME", rgb(0x89b4fa));
+        }
+        let a = self.agent.to_lowercase();
+        if a.contains("claude") {
+            ("CLAUDE", rgb(0xe5c07b))
+        } else if a.contains("antigravity") || a.contains("agy") {
+            ("AGY", rgb(0x56b6c2))
+        } else if a.contains("codex") {
+            ("CODEX", rgb(0x98c379))
+        } else if a == "zsh" || a.contains("zsh") {
+            ("ZSH", rgb(0xc678dd))
+        } else if a == "fish" {
+            ("FISH", rgb(0x94e2d5))
+        } else if a == "nu" {
+            ("NU", rgb(0x94e2d5))
+        } else if a.contains("python") {
+            ("PYTHON", rgb(0x98c379))
+        } else if a.contains("vim") {
+            ("VIM", rgb(0xa6e3a1))
+        } else if a.contains("bash") || a == "shell" {
+            ("BASH", rgb(0x9aa5be))
+        } else {
+            ("PROC", rgb(0x9aa5be))
+        }
+    }
+
+    pub(crate) fn effective_status(&self) -> EffectiveStatus {
+        if self.simulated_waiting || is_waiting_str(self.raw_status.as_deref()) {
+            EffectiveStatus::Waiting
+        } else if matches!(self.raw_status.as_deref(), Some("working" | "running")) {
+            EffectiveStatus::Working
+        } else {
+            EffectiveStatus::Done
+        }
+    }
+
+    pub(crate) fn is_recently_dismissed(&self, now: Instant) -> bool {
+        let Some((at, prev_turn, ref prev_status)) = self.dismissed_at else {
+            return false;
+        };
+        !self.simulated_waiting
+            && self.turn == prev_turn
+            && self.raw_status == *prev_status
+            && now.duration_since(at) < Duration::from_secs(240)
+    }
+}
+
+pub(crate) fn is_waiting_str(status: Option<&str>) -> bool {
+    matches!(status, Some("waiting" | "blocked" | "needs_input"))
+}
+
+/// Local decision-model seam: scores both `urgency` (`0.0..=1.0`, matching
+/// `attention-watch` anchors) and carousel `score` for ordering the left queue.
+///
+/// Later, an attention curator agent can also return `related_ids` here so
+/// sibling/linked tiles pull adjacent to the active Fovea window.
+pub(crate) fn rank_session(node: &CarouselNode, child_count: usize, now: Instant) -> PriorityRank {
+    let status = node.effective_status();
+    let dismissed = node.is_recently_dismissed(now);
+
+    let (base_urgency, tier_score, tier_label) = match status {
+        EffectiveStatus::Waiting => {
+            let wait_secs = node
+                .waiting_since
+                .map(|t| now.duration_since(t).as_secs_f32())
+                .unwrap_or(0.0);
+            let urg = if node.simulated_waiting {
+                0.95
+            } else {
+                (0.72 + (wait_secs / 600.0).min(0.20)).min(0.96)
+            };
+            (
+                urg,
+                110.0 + (wait_secs / 8.0).min(45.0),
+                if node.simulated_waiting {
+                    "sim-waiting"
+                } else {
+                    "needs attention"
+                },
+            )
+        }
+        EffectiveStatus::Working => (0.45, 48.0, "working quietly"),
+        EffectiveStatus::Done => (0.20, 8.0, "idle"),
+    };
+
+    let mass_bonus = ((node.turn as f32) + 1.0).log2() * 2.5;
+    let tree_bonus = (child_count as f32) * 4.0;
+    let agent_bonus = if node.agent.as_ref() == "claude-code" {
+        4.0
+    } else {
+        0.0
+    };
+    let dismissed_penalty = if dismissed { -90.0 } else { 0.0 };
+    let urgency = (base_urgency
+        + (child_count as f32 * 0.03).min(0.08)
+        - if dismissed { 0.18 } else { 0.0 })
+    .clamp(0.05, 0.99);
+
+    let score = tier_score + mass_bonus + tree_bonus + agent_bonus + dismissed_penalty;
+
+    let mut notes = vec![format!("U={urgency:.2} · {tier_label}")];
+    if child_count > 0 {
+        notes.push(format!("{child_count} children"));
+    }
+    if node.turn > 0 {
+        notes.push(format!("{} turns", node.turn));
+    }
+    if dismissed {
+        notes.push("dismissed".to_string());
+    }
+
+    PriorityRank {
+        urgency,
+        score,
+        reason: notes.join(" · ").into(),
+    }
+}
+
+pub(crate) fn compute_equal_plane_rects(
+    n: usize,
+    stage_x: f32,
+    stage_y: f32,
+    stage_w: f32,
+    stage_h: f32,
+) -> Vec<(f32, f32, f32, f32)> {
+    let gap = 12.0_f32;
+    match n {
+        0 => Vec::new(),
+        1 => vec![(stage_x, stage_y, stage_w, stage_h)],
+        2 => {
+            let cw = ((stage_w - gap) * 0.5).max(200.0);
+            vec![
+                (stage_x, stage_y, cw, stage_h),
+                (stage_x + cw + gap, stage_y, cw, stage_h),
+            ]
+        }
+        3 => {
+            let cw = ((stage_w - gap * 2.0) / 3.0).max(160.0);
+            vec![
+                (stage_x, stage_y, cw, stage_h),
+                (stage_x + cw + gap, stage_y, cw, stage_h),
+                (stage_x + (cw + gap) * 2.0, stage_y, cw, stage_h),
+            ]
+        }
+        _ => {
+            let cw = ((stage_w - gap) * 0.5).max(200.0);
+            let ch = ((stage_h - gap) * 0.5).max(140.0);
+            vec![
+                (stage_x, stage_y, cw, ch),
+                (stage_x + cw + gap, stage_y, cw, ch),
+                (stage_x, stage_y + ch + gap, cw, ch),
+                (stage_x + cw + gap, stage_y + ch + gap, cw, ch),
+            ]
+        }
+    }
+}
+
+pub(crate) fn lerp_rect(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32), t: f32) -> (f32, f32, f32, f32) {
+    (
+        lerp_f32(a.0, b.0, t),
+        lerp_f32(a.1, b.1, t),
+        lerp_f32(a.2, b.2, t),
+        lerp_f32(a.3, b.3, t),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::PI;
+
+    fn make_term_node(addr: &str, status: Option<&str>) -> CarouselNode {
+        CarouselNode::from_terminal(
+            HcTerminal {
+                address: addr.to_string(),
+                name: Some(addr.to_string()),
+                agent: Some("claude".to_string()),
+                cwd: Some("/home/user/fovea".to_string()),
+                parent: None,
+                status: status.map(str::to_string),
+                turn: 3,
+                where_field: None,
+                labels: HashMap::new(),
+            },
+            0.0,
+            1000.0,
+        )
+    }
+
+    #[test]
+    fn angle_wrapping_across_pi() {
+        let a = wrap_angle(3.0 * PI);
+        assert!((a - PI).abs() < 1e-4 || (a + PI).abs() < 1e-4);
+        assert!((wrap_angle(-1.5 * PI) - 0.5 * PI).abs() < 1e-5);
+
+        let diff = wrap_angle_diff(1.8 * PI);
+        assert!((diff + 0.2 * PI).abs() < 1e-5);
+        let diff_neg = wrap_angle_diff(-1.8 * PI);
+        assert!((diff_neg - 0.2 * PI).abs() < 1e-5);
+    }
+
+    #[test]
+    fn point_in_quad_detects_inside_and_outside() {
+        let quad = [
+            point(10.0, 10.0),
+            point(110.0, 10.0),
+            point(110.0, 60.0),
+            point(10.0, 60.0),
+        ];
+        assert!(point_in_quad(point(50.0, 30.0), &quad));
+        assert!(!point_in_quad(point(5.0, 30.0), &quad));
+        assert!(!point_in_quad(point(50.0, 70.0), &quad));
+    }
+
+    #[test]
+    fn equal_plane_rects_cover_zero_to_four_panes() {
+        assert!(compute_equal_plane_rects(0, 0.0, 0.0, 1000.0, 800.0).is_empty());
+        let r1 = compute_equal_plane_rects(1, 10.0, 20.0, 1000.0, 800.0);
+        assert_eq!(r1, vec![(10.0, 20.0, 1000.0, 800.0)]);
+
+        let r2 = compute_equal_plane_rects(2, 0.0, 0.0, 1012.0, 800.0);
+        assert_eq!(r2.len(), 2);
+        assert!((r2[0].2 - 500.0).abs() < 1e-3);
+        assert!((r2[1].0 - 512.0).abs() < 1e-3);
+
+        let r3 = compute_equal_plane_rects(3, 0.0, 0.0, 924.0, 800.0);
+        assert_eq!(r3.len(), 3);
+        assert!((r3[0].2 - 300.0).abs() < 1e-3);
+
+        let r4 = compute_equal_plane_rects(4, 0.0, 0.0, 1012.0, 812.0);
+        assert_eq!(r4.len(), 4);
+        assert!((r4[0].2 - 500.0).abs() < 1e-3);
+        assert!((r4[0].3 - 400.0).abs() < 1e-3);
+        assert!((r4[3].0 - 512.0).abs() < 1e-3);
+        assert!((r4[3].1 - 412.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn rank_session_orders_waiting_working_done_and_demotes_dismissed() {
+        let now = Instant::now();
+        let waiting = make_term_node("t1", Some("waiting"));
+        let working = make_term_node("t2", Some("working"));
+        let done = make_term_node("t3", Some("done"));
+        let mut dismissed_waiting = make_term_node("t4", Some("waiting"));
+        dismissed_waiting.dismissed_at = Some((now, 3, Some("waiting".to_string())));
+
+        let r_wait = rank_session(&waiting, 0, now);
+        let r_work = rank_session(&working, 0, now);
+        let r_done = rank_session(&done, 0, now);
+        let r_dism = rank_session(&dismissed_waiting, 0, now);
+
+        assert!(r_wait.score > r_work.score);
+        assert!(r_work.score > r_done.score);
+        assert!(r_wait.score > r_dism.score);
+        assert!(r_dism.reason.contains("dismissed"));
+    }
+}

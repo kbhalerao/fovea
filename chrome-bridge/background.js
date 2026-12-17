@@ -19,7 +19,7 @@ async function pushTabs() {
       body: JSON.stringify({ tabs }),
     });
   } catch {
-    // Horizon is not running; stay quiet.
+    // Fovea is not running; stay quiet.
   }
 }
 
@@ -49,7 +49,7 @@ async function handleCommand(cmd) {
       await chrome.tabs.remove(cmd.tabId);
     }
   } catch (err) {
-    console.warn("Horizon bridge command failed:", err);
+    console.warn("Fovea bridge command failed:", err);
   }
 }
 
@@ -96,9 +96,9 @@ chrome.tabs.onUpdated.addListener((_tabId, changeInfo) => {
   }
 });
 
-chrome.alarms.create("horizon-keepalive", { periodInMinutes: 0.5 });
+chrome.alarms.create("fovea-keepalive", { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === "horizon-keepalive") {
+  if (alarm.name === "fovea-keepalive") {
     ensureRunning();
   }
 });

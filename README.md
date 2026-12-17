@@ -1,31 +1,74 @@
 # Fovea
 
-A GPU-accelerated spatial attention cockpit for live `herdr` agent fleets, built with **GPUI (`0.3.0`)** — Zed's hybrid immediate/retained-mode UI framework for Rust. Features the Horizon 3D cylindrical carousel, the Fovea gravity lens, a Chrome tab bridge, and standalone GPUI examples.
+A GPU-accelerated spatial attention cockpit for live `herdr` agent fleets, built with **GPUI (`0.3.0`)** — Zed's hybrid immediate/retained-mode UI framework for Rust. Features a 3D cylindrical carousel over receding topographic contours, a hardware-rendered `vt100` Fovea stage (single focus or up to 4 equal pinned panes), a local Chrome tab bridge, and standalone GPUI examples.
 
-> **Toolchain note:** `rust-toolchain.toml` pins Rust `1.100.0` (matching upstream `zed-industries/gpui`), which `gpui-macros 0.3.0` requires.
+> **Toolchain & Prerequisites:**
+> - `rust-toolchain.toml` pins Rust `1.100.0` (matching upstream `zed-industries/gpui`, required by `gpui-macros 0.3.0`).
+> - Runtime expects `herdr-core` (`hc` CLI in `PATH`) for live session discovery (`hc ls`) and framed PTY streaming (`hc connect`).
 
-## Core GPUI Mental Model
+## Quickstart
 
-1. **Application (`gpui_platform::application()`)** — Boots the OS event loop (Wayland/X11 on Linux, Metal on macOS, DirectX on Windows) and gives your startup closure an `&mut App`.
-2. **Entities (`Entity<T>`)** — Views and models are plain Rust structs owned by GPUI's entity store (`cx.new(|_| MyView { ... })`), giving you safe handle-based state without `Rc<RefCell<...>>`.
-3. **Declarative Views (`Render` + `div()`)** — A view implements `Render` and returns a tree of Flexbox/Grid `div()` elements styled via Tailwind-like method chains (`.flex()`, `.gap_3()`, `.bg(...)`, `.hover(...)`).
-4. **Explicit Re-rendering (`Context<Self>` + `cx.notify()`)** — There is no Virtual DOM or hooks. Event handlers (`cx.listener(...)`) mutate your struct directly and call `cx.notify()` to schedule the next GPU frame.
-5. **Immediate-Mode Canvas (`canvas()`)** — Drop down to raw GPU vector paths (`PathBuilder` + `window.paint_path(...)`) or quads anywhere inside a normal layout tree.
+```sh
+# Launch Fovea in release mode (recommended for 120fps+ GPU rendering)
+cargo run --release
 
-## Tree Structures in GPUI
+# Run unit tests
+cargo test
+```
 
-GPUI projects typically build trees using one of two patterns — both are included here so you can compare them directly:
+## Keybindings (`Fovea` context)
 
-- **Flattened Virtualized Projection (`examples/tree_view.rs`)** — Used by Zed's Project Panel and Outline. Keep hierarchical nodes in memory, flatten only expanded nodes into `Vec<VisibleRow>`, and render inside `uniform_list()` with `UniformListScrollHandle`. Scales effortlessly to thousands of nodes and makes keyboard navigation (`Up`/`Down`/`Left`/`Right` or `j`/`k`/`h`/`l`) linear and fast.
-- **Direct Recursive `div()` (`examples/nested_tree.rs`)** — Render children recursively inside nested `.ml_3().pl_3().border_l_1()` containers. Simple and gives continuous CSS guide lines for free, ideal for small/shallow trees (< ~200 nodes).
+| Shortcut | Action |
+| --- | --- |
+| `Alt+G` / `Ctrl+P` | Open Quick Go fuzzy switcher (sessions + Chrome tabs) |
+| `Alt+I` | Pin / unpin focused card to the Fovea plane (up to 4 equal panes) |
+| `Alt+1` .. `Alt+6` | Jump to related satellite session #1–#6 |
+| `Alt+Shift+1` / `2` / `3` | Switch attention mode (`DeepFocus` / `Flow` / `PollStack`) |
+| `Alt+N` / `Alt+→` | Dismiss current card and pull next incoming session |
+| `Alt+P` / `Alt+←` | Recall last dismissed card |
+| `Alt+F` / `Alt+Enter` | Toggle full-screen curtain behind Fovea |
+| `Alt+O` | Toggle flat tiled desktop Overview morph |
+| `Alt+T` | Toggle `TRM ❯` (`@session` / `/command` routing bar) |
+| `Alt+B` | Focus best-matched Chrome tab for the current session |
+| `Alt+A` | Toggle *Auto-bring* matched Chrome tab on focus |
+| `Alt+C` | Show / hide Chrome tabs in carousel |
+| `Alt+X` | Close focused Chrome tab |
+| `Alt+-` / `Alt+=` | Shrink / expand Fovea panel size |
+| `Alt+R` | Refresh `hc ls` fleet immediately |
+| `Alt+W` | Simulate a waiting session (demo/testing) |
+| `Alt+Esc` | Close overlay / exit Overview or Curtain / unfocus |
 
-## Run the Interactive Showcase & Examples
+## Architecture (`src/`)
+
+- `src/main.rs` — Window bootstrap and `Fovea` keybindings.
+- `src/actions.rs` — GPUI action declarations (`actions!(fovea, [...])`).
+- `src/app/` — `FoveaApp` state (`mod.rs`), fleet & carousel physics (`fleet.rs`), keyboard/TRM/Quick Go/selection input (`input.rs`), GPU scene & 3D carousel renderer (`render.rs`), and card/rail/overlay builders (`cards.rs`).
+- `src/vt.rs` — Framed `hc connect` multiplex client, `vt100::Parser` snapshotting, Kitty keyboard + DEC `?2026` synchronized output tracking, and GPU canvas text painter.
+- `src/carousel.rs` — 3D cylinder projection, quad hit-testing, equal multi-pane layout, and `rank_session()` scoring.
+- `src/herdr.rs` — `hc ls` JSON schema and CLI poller.
+- `src/chrome_bridge.rs` — Local HTTP bridge (`127.0.0.1:47821`) and tab-to-session matching.
+- `src/slash.rs` — Built-in, global (`~/.claude/`), and project-local slash-command discovery & prompt completion.
+- `src/state.rs` — Persisted UI preferences at `~/.config/fovea/state.json` (with automatic fallback from legacy `~/.config/horizon/state.json`).
+- `src/fonts.rs` & `src/widgets.rs` — Installed monospace font probing/metrics and shared UI helpers.
+
+## Chrome Tab Bridge (`chrome-bridge/`)
+
+Fovea runs a local HTTP bridge on `127.0.0.1:47821`. To stream open Chrome tabs and focus/pop out related tabs directly from Fovea:
+
+1. Open `chrome://extensions` in Google Chrome and enable **Developer mode**.
+2. Click **Load unpacked** (or reload) and select `chrome-bridge/`.
+3. Fovea matches tabs automatically by terminal URLs, workspace/repo name, or explicit `herdr` labels:
+   ```sh
+   hc label t17 ref_url=http://localhost:3000
+   ```
+   Click any matched tab pill (or press **`Alt+B`**) to focus it, click **`↗`** to pop it into its own window, or toggle **`Alt+A`** (*Auto-bring*) so pulling a session into Fovea brings its browser tab with it.
+
+## Standalone GPUI Examples (`examples/`)
 
 | Target | Command | What it demonstrates |
 | --- | --- | --- |
-| **Horizon (3D Carousel)** | `cargo run --example horizon` | 3D cylindrical carousel over topographic contours, left-incoming / right-dismissed flow, Overview zoom-out |
-| **Fovea (Live `herdr`)** | `cargo run --example fovea` | Foveated Gravity Lens over live `hc ls` / `hc read` sessions, local priority ranker, spring orbital rotation |
-| **Interactive Showcase** | `cargo run` | Tabbed tour starting on **Tree View**, plus Layout, Counter, List, and Canvas |
+| **Interactive Showcase** | `cargo run --example showcase` | Tabbed tour starting on **Tree View**, plus Layout, Counter, List, and Canvas |
+| **Gravity Lens Prototype** | `cargo run --example gravity_lens` | Earlier 2D Foveated Gravity Lens over live `hc ls` / `hc read` sessions |
 | **Virtualized Tree View** | `cargo run --example tree_view` | Zed-style flattened tree in `uniform_list`, keyboard nav, node inspector, 5k-node stress toggle |
 | **Recursive `div()` Tree** | `cargo run --example nested_tree` | Simple recursive `render_node()` with CSS indent borders |
 | **Hello World** | `cargo run --example hello_world` | Minimal window, centered text, and styled colored swatches |
@@ -33,18 +76,6 @@ GPUI projects typically build trees using one of two patterns — both are inclu
 | **Grid Layout** | `cargo run --example grid_layout` | Responsive Holy Grail layout using `grid()` and `container_query()` |
 | **Uniform List** | `cargo run --example uniform_list` | Virtualized scrolling over 1,000 rows (`uniform_list`) |
 | **Custom Painting** | `cargo run --example painting` | `canvas()`, `PathBuilder` fills/gradients, and freehand mouse drawing |
-
-## Chrome Tab Bridge (`chrome-bridge/`)
-
-`horizon` runs a local HTTP bridge on `127.0.0.1:47821`. To stream open Chrome tabs and focus/pop out related tabs directly from the Fovea:
-
-1. Open `chrome://extensions` in Google Chrome and enable **Developer mode**.
-2. Click **Load unpacked** and select `chrome-bridge/`.
-3. Horizon matches tabs automatically by terminal URLs, workspace/repo name, or explicit `herdr` labels:
-   ```sh
-   hc label t17 ref_url=http://localhost:3000
-   ```
-   Click any matched tab pill (or press **`B`**) to focus it, click **`↗`** to pop it into its own window, or toggle **`A`** (*Auto-bring*) so pulling a session into the Fovea brings its browser tab with it.
 
 ## Linux / Ubuntu System Dependencies
 

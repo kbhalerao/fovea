@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Horizon Chrome Tab Bridge",
+  "name": "Fovea Chrome Tab Bridge",
   "version": "0.1.0",
-  "description": "Streams open tab metadata to local Horizon GPUI app and focuses/pops out related tabs on request.",
+  "description": "Streams open tab metadata to local Fovea GPUI app and focuses/pops out related tabs on request.",
   "permissions": ["tabs", "alarms"],
   "host_permissions": ["http://127.0.0.1:47821/*"],
   "background": {

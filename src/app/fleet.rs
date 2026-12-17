@@ -1,0 +1,1220 @@
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
+
+use gpui::{Context, Point, Pixels, SharedString, Window, point};
+
+use crate::{
+    actions::*,
+    carousel::{
+        Camera, CarouselNode, EffectiveStatus, FocusMode, NodeOrigin, PriorityRank, RING_CENTER_Z,
+        cylinder_plane_corners, lerp_f32, lerp_pt, point_in_quad, rank_session, wrap_angle,
+        wrap_angle_diff,
+    },
+    chrome_bridge::{ChromeCommand, ChromeTab, match_related_tabs, truncate_chars, url_host},
+    herdr::{HcLsOutput, fetch_hc_ls},
+    state::save_persisted_state,
+};
+
+use super::FoveaApp;
+
+impl FoveaApp {
+    pub(crate) fn is_pinned(&self, addr: &str) -> bool {
+        self.pinned_addrs.iter().any(|a| a == addr)
+    }
+
+    pub(crate) fn prune_missing_pins(&mut self) {
+        let live: HashSet<&str> = self.nodes.iter().map(|n| n.address.as_str()).collect();
+        self.pinned_addrs.retain(|a| live.contains(a.as_str()));
+        if self
+            .dock_hover_addr
+            .as_deref()
+            .is_some_and(|a| !live.contains(a))
+        {
+            self.dock_hover_addr = None;
+        }
+        if self
+            .last_peek_addr
+            .as_deref()
+            .is_some_and(|a| !live.contains(a))
+        {
+            self.last_peek_addr = None;
+        }
+    }
+
+    pub(crate) fn base_plane_addrs(&self) -> Vec<String> {
+        let live: HashSet<&str> = self.nodes.iter().map(|n| n.address.as_str()).collect();
+        let mut out: Vec<String> = self
+            .pinned_addrs
+            .iter()
+            .filter(|a| live.contains(a.as_str()))
+            .take(4)
+            .cloned()
+            .collect();
+        if let Some(f) = self.focused_addr.as_ref()
+            && live.contains(f.as_str())
+            && !out.contains(f)
+        {
+            if out.len() < 4 {
+                out.push(f.clone());
+            } else {
+                out[3] = f.clone();
+            }
+        }
+        out
+    }
+
+    pub(crate) fn active_peek_addr(&self) -> Option<String> {
+        if self.overview_mode || self.curtain_down {
+            return None;
+        }
+        let hover = self.dock_hover_addr.as_deref()?;
+        if !self.nodes.iter().any(|n| n.address == hover) {
+            return None;
+        }
+        let base = self.base_plane_addrs();
+        if base.len() >= 4 || base.iter().any(|a| a == hover) {
+            return None;
+        }
+        Some(hover.to_string())
+    }
+
+    pub(crate) fn toggle_pin(&mut self, addr: String, cx: &mut Context<Self>) {
+        if let Some(pos) = self.pinned_addrs.iter().position(|a| a == &addr) {
+            self.pinned_addrs.remove(pos);
+        } else if self.pinned_addrs.len() >= 4 {
+            self.send_feedback = Some(("Max 4 pinned cards — unpin one first".into(), Instant::now()));
+            cx.notify();
+            return;
+        } else {
+            self.pinned_addrs.push(addr.clone());
+            if self.focused_addr.is_none() {
+                self.focused_addr = Some(addr);
+            }
+        }
+        self.sync_live_screen_target();
+        self.recompute_carousel_targets();
+        cx.notify();
+    }
+
+    pub(crate) fn unpin_all(&mut self, cx: &mut Context<Self>) {
+        if !self.pinned_addrs.is_empty() {
+            self.pinned_addrs.clear();
+            self.sync_live_screen_target();
+            self.recompute_carousel_targets();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn on_toggle_pin_focused(
+        &mut self,
+        _: &TogglePinFocused,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(addr) = self.focused_addr.clone() {
+            self.toggle_pin(addr, cx);
+        }
+    }
+
+    pub(crate) fn select_related_satellite(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(focused) = self
+            .focused_addr
+            .as_deref()
+            .and_then(|a| self.nodes.iter().find(|n| n.address == a))
+            .cloned()
+        else {
+            return;
+        };
+        let related = self.related_cluster_nodes(&focused);
+        if let Some((_, target)) = related.get(index) {
+            let addr = target.address.clone();
+            self.focus_session(addr, cx);
+        }
+    }
+
+    pub(crate) fn on_select_related_1(&mut self, _: &SelectRelated1, _w: &mut Window, cx: &mut Context<Self>) {
+        self.select_related_satellite(0, cx);
+    }
+    pub(crate) fn on_select_related_2(&mut self, _: &SelectRelated2, _w: &mut Window, cx: &mut Context<Self>) {
+        self.select_related_satellite(1, cx);
+    }
+    pub(crate) fn on_select_related_3(&mut self, _: &SelectRelated3, _w: &mut Window, cx: &mut Context<Self>) {
+        self.select_related_satellite(2, cx);
+    }
+    pub(crate) fn on_select_related_4(&mut self, _: &SelectRelated4, _w: &mut Window, cx: &mut Context<Self>) {
+        self.select_related_satellite(3, cx);
+    }
+    pub(crate) fn on_select_related_5(&mut self, _: &SelectRelated5, _w: &mut Window, cx: &mut Context<Self>) {
+        self.select_related_satellite(4, cx);
+    }
+    pub(crate) fn on_select_related_6(&mut self, _: &SelectRelated6, _w: &mut Window, cx: &mut Context<Self>) {
+        self.select_related_satellite(5, cx);
+    }
+
+    pub(crate) fn refresh_now(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async { fetch_hc_ls() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if let Ok(output) = result {
+                    app.poll_error = None;
+                    app.merge_fleet(output, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn merge_fleet(&mut self, output: HcLsOutput, cx: &mut Context<Self>) -> bool {
+        let now = Instant::now();
+        let connected: Vec<&str> = output
+            .machines
+            .iter()
+            .filter(|m| m.state == "connected")
+            .map(|m| m.name.as_str())
+            .collect();
+        let new_machines_summary: SharedString = if connected.is_empty() {
+            "local".into()
+        } else {
+            format!("local + {}", connected.join(", ")).into()
+        };
+        let mut changed = self.machines_summary != new_machines_summary || self.nodes.is_empty();
+        self.machines_summary = new_machines_summary;
+
+        let mut existing: HashMap<String, CarouselNode> = self
+            .nodes
+            .drain(..)
+            .map(|n| (n.address.clone(), n))
+            .collect();
+
+        // Keep existing Chrome tab nodes intact; merge Herdr terminals
+        let mut chrome_kept: Vec<CarouselNode> = Vec::new();
+        let keys: Vec<String> = existing.keys().cloned().collect();
+        for k in keys {
+            if k.starts_with("tab:")
+                && let Some(n) = existing.remove(&k)
+            {
+                chrome_kept.push(n);
+            }
+        }
+
+        let total = output.terminals.len().max(1);
+        for (i, term) in output.terminals.into_iter().enumerate() {
+            if let Some(mut node) = existing.remove(&term.address) {
+                let was_waiting = node.effective_status() == EffectiveStatus::Waiting;
+                let new_label: SharedString = term
+                    .name
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .map(SharedString::from)
+                    .unwrap_or_else(|| node.label.clone());
+                let new_ws: SharedString = term
+                    .where_field
+                    .clone()
+                    .map(SharedString::from)
+                    .unwrap_or_else(|| node.workspace.clone());
+                let new_cwd: SharedString = term
+                    .cwd
+                    .clone()
+                    .map(SharedString::from)
+                    .unwrap_or_else(|| node.cwd.clone());
+                if node.raw_status != term.status
+                    || node.turn != term.turn
+                    || node.parent != term.parent
+                    || node.labels != term.labels
+                    || node.label != new_label
+                    || node.workspace != new_ws
+                    || node.cwd != new_cwd
+                {
+                    changed = true;
+                }
+                node.raw_status = term.status;
+                node.turn = term.turn;
+                node.parent = term.parent;
+                node.labels = term.labels;
+                node.label = new_label;
+                node.workspace = new_ws;
+                node.cwd = new_cwd;
+                let is_waiting = node.effective_status() == EffectiveStatus::Waiting;
+                if is_waiting && !was_waiting {
+                    node.waiting_since = Some(now);
+                    // Newly waiting sessions re-enter the left incoming queue
+                    self.dismissed_stack.retain(|a| a != &node.address);
+                } else if !is_waiting {
+                    node.waiting_since = None;
+                }
+                self.nodes.push(node);
+            } else {
+                changed = true;
+                let spawn_theta = -0.35 - (i as f32 / total as f32) * 0.7;
+                self.nodes
+                    .push(CarouselNode::from_terminal(term, spawn_theta, 1180.0));
+            }
+        }
+        // Any remaining non-chrome entries in `existing` were removed terminals
+        if !existing.is_empty() {
+            changed = true;
+        }
+        self.nodes.extend(chrome_kept);
+
+        let live_addrs: HashSet<String> = self.nodes.iter().map(|n| n.address.clone()).collect();
+        let prev_dismissed = self.dismissed_stack.len();
+        self.dismissed_stack.retain(|a| live_addrs.contains(a));
+        if self.dismissed_stack.len() != prev_dismissed {
+            changed = true;
+        }
+        self.prune_missing_pins();
+
+        if changed {
+            self.recompute_carousel_targets();
+        }
+
+        if self.focused_addr.is_none()
+            && let Some(first) = self
+                .next_incoming_address()
+                .or_else(|| self.nodes.first().map(|n| n.address.clone()))
+        {
+            self.focus_session(first, cx);
+            changed = true;
+        } else if let Some(addr) = self.focused_addr.clone()
+            && !live_addrs.contains(&addr)
+        {
+            self.focused_addr = None;
+            self.sync_live_screen_target();
+            changed = true;
+        }
+        changed
+    }
+
+    pub(crate) fn sync_chrome_nodes(&mut self) {
+        let (tabs, _, rev) = self.chrome_snapshot();
+        self.last_chrome_rev = rev;
+
+        let mut existing_tabs: HashMap<String, CarouselNode> = HashMap::new();
+        self.nodes.retain(|n| {
+            if n.is_chrome() {
+                existing_tabs.insert(n.address.clone(), n.clone());
+                false
+            } else {
+                true
+            }
+        });
+
+        if self.show_chrome_tabs {
+            let visible_tabs: Vec<ChromeTab> = tabs
+                .into_iter()
+                .filter(|t| {
+                    let u = t.url.to_lowercase();
+                    !u.starts_with("chrome://") && !u.starts_with("chrome-extension://")
+                })
+                .collect();
+            let total = visible_tabs.len().max(1);
+            for (i, tab) in visible_tabs.into_iter().enumerate() {
+                let addr = format!("tab:{}", tab.id);
+                if let Some(mut node) = existing_tabs.remove(&addr) {
+                    let raw_title = if tab.title.is_empty() {
+                        tab.url.clone()
+                    } else {
+                        tab.title.clone()
+                    };
+                    node.label = truncate_chars(&raw_title, 34).into();
+                    node.workspace = url_host(&tab.url).into();
+                    node.cwd = tab.url.clone().into();
+                    node.origin = NodeOrigin::Chrome(tab);
+                    self.nodes.push(node);
+                } else {
+                    let th = -0.45 - (i as f32 / total as f32) * 0.65;
+                    self.nodes
+                        .push(CarouselNode::from_chrome_tab(tab, th, 940.0));
+                }
+            }
+        }
+
+        let live_addrs: HashSet<String> = self.nodes.iter().map(|n| n.address.clone()).collect();
+        self.dismissed_stack.retain(|a| live_addrs.contains(a));
+        self.prune_missing_pins();
+        if let Some(ref f) = self.focused_addr
+            && !live_addrs.contains(f)
+        {
+            let next = self.next_incoming_address();
+            if next.as_deref().is_some_and(|a| !a.starts_with("tab:")) {
+                self.vt_frame = None;
+            }
+            self.focused_addr = next;
+            self.sync_live_screen_target();
+        }
+        self.recompute_carousel_targets();
+    }
+
+    /// Assigns cylindrical `(theta, radius, elev_y, opacity)` and flat Overview tile
+    /// coordinates to every node.
+    pub(crate) fn recompute_carousel_targets(&mut self) {
+        let now = Instant::now();
+
+        let mut child_counts: HashMap<String, usize> = HashMap::new();
+        for node in &self.nodes {
+            if let Some(p) = &node.parent {
+                *child_counts.entry(p.clone()).or_insert(0) += 1;
+            }
+        }
+
+        for node in &mut self.nodes {
+            if node.is_chrome() {
+                let dismissed = node.is_recently_dismissed(now);
+                let urgency = if dismissed { 0.14 } else { 0.34 };
+                node.rank = PriorityRank {
+                    urgency,
+                    score: if dismissed { -60.0 } else { 22.0 },
+                    reason: format!("U={urgency:.2} · open Chrome tab").into(),
+                };
+            } else {
+                let children = child_counts.get(&node.address).copied().unwrap_or(0);
+                node.rank = rank_session(node, children, now);
+            }
+            node.queue_pos = None;
+            node.is_dismissed_side = false;
+        }
+
+        // Partition non-focused sessions into:
+        // - Left incoming queue (ranked by local decision policy)
+        // - Right dismissed trail (most recently dismissed closest to center-right)
+        let dismissed_set: HashSet<&str> =
+            self.dismissed_stack.iter().map(|s| s.as_str()).collect();
+
+        let mut left_indices: Vec<usize> = Vec::new();
+        let mut right_indices: Vec<usize> = Vec::new();
+
+        for (i, node) in self.nodes.iter().enumerate() {
+            if self.focused_addr.as_deref() == Some(node.address.as_str()) {
+                continue;
+            }
+            if dismissed_set.contains(node.address.as_str()) {
+                right_indices.push(i);
+            } else {
+                left_indices.push(i);
+            }
+        }
+
+        left_indices.sort_by(|&a, &b| {
+            self.nodes[b]
+                .rank
+                .score
+                .partial_cmp(&self.nodes[a].rank.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| self.nodes[a].address.cmp(&self.nodes[b].address))
+        });
+
+        // Order right side so most recently dismissed sits closest to center-right
+        let stack_pos: HashMap<&str, usize> = self
+            .dismissed_stack
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(rank, a)| (a.as_str(), rank))
+            .collect();
+        right_indices.sort_by_key(|&i| {
+            stack_pos
+                .get(self.nodes[i].address.as_str())
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+
+        // Dynamic cylinder yield based on active Fovea panel width
+        let w = f32::from(self.viewport.width).max(800.0);
+        let h = f32::from(self.viewport.height).max(560.0);
+        let width_ratio = (self.panel_w / w).clamp(0.28, 0.92);
+        let front_gap = (0.34 + width_ratio * 0.22).min(0.62);
+        let tau = self.focus_mode.threshold();
+
+        // Evenly distribute all non-focused items around the full 360° circular ring
+        // while keeping a clean gap behind the front Fovea card:
+        // Left queue runs counter-clockwise (-front_gap -> -PI), right dismissed trail
+        // runs clockwise (+front_gap -> +PI).
+        let n_ring = (left_indices.len() + right_indices.len()).max(1);
+        let step = (std::f32::consts::TAU - 2.0 * front_gap) / (n_ring as f32);
+
+        for (q_idx, &idx) in left_indices.iter().enumerate() {
+            let node = &mut self.nodes[idx];
+            node.queue_pos = Some(q_idx + 1);
+            let clears_tau = node.rank.urgency >= tau;
+            let th = wrap_angle(-front_gap - (q_idx as f32 + 0.5) * step);
+            let frontness = 0.5 + 0.5 * th.cos();
+
+            let base_r = if clears_tau {
+                500.0
+            } else if node.is_chrome() {
+                600.0
+            } else {
+                565.0
+            };
+            let base_opacity = if clears_tau {
+                (0.55 + 0.34 * frontness).min(0.88)
+            } else if node.is_chrome() {
+                0.15 + 0.18 * frontness
+            } else {
+                match node.effective_status() {
+                    EffectiveStatus::Waiting | EffectiveStatus::Working => 0.22 + 0.24 * frontness,
+                    EffectiveStatus::Done => 0.12 + 0.14 * frontness,
+                }
+            };
+            let base_elev = 148.0 + (1.0 - th.cos()) * 42.0;
+
+            node.target_theta = th;
+            node.target_radius = base_r;
+            node.target_elev_y = base_elev;
+            node.rest_theta = th;
+            node.rest_radius = base_r;
+            node.rest_elev_y = base_elev;
+            node.target_opacity = base_opacity;
+        }
+
+        for (r_idx, &idx) in right_indices.iter().enumerate() {
+            let node = &mut self.nodes[idx];
+            node.is_dismissed_side = true;
+            let th = wrap_angle(front_gap + (r_idx as f32 + 0.5) * step);
+            let frontness = 0.5 + 0.5 * th.cos();
+            let is_working = node.effective_status() == EffectiveStatus::Working;
+            let r = if is_working { 575.0 } else { 610.0 };
+            let elev = 148.0 + (1.0 - th.cos()) * 42.0;
+
+            node.target_theta = th;
+            node.target_radius = r;
+            node.target_elev_y = elev;
+            node.rest_theta = th;
+            node.rest_radius = r;
+            node.rest_elev_y = elev;
+            node.target_opacity = if is_working {
+                0.18 + 0.16 * frontness
+            } else {
+                0.11 + 0.14 * frontness
+            };
+        }
+
+        // Focused window sits dead-center at theta = 0, near viewer
+        if let Some(f_addr) = self.focused_addr.as_deref()
+            && let Some(focused) = self.nodes.iter_mut().find(|n| n.address == f_addr)
+        {
+            focused.target_theta = 0.0;
+            focused.target_radius = 560.0;
+            focused.target_elev_y = 165.0;
+            focused.rest_theta = 0.0;
+            focused.rest_radius = 560.0;
+            focused.rest_elev_y = 165.0;
+            focused.target_opacity = 0.96;
+        }
+
+        // Hovered window rises cleanly above the carousel ring in the open wing outside the Fovea
+        if let Some(h_addr) = self.hovered_addr.as_deref()
+            && self.focused_addr.as_deref() != Some(h_addr)
+            && let Some(hovered) = self.nodes.iter_mut().find(|n| n.address == h_addr)
+        {
+            let side = if hovered.rest_theta < 0.0 { -1.0_f32 } else { 1.0_f32 };
+            if hovered.rest_theta.sin().abs() < 0.80 {
+                hovered.target_theta = side * 1.18;
+            }
+            hovered.target_radius = hovered.rest_radius.max(665.0);
+            hovered.target_elev_y = 345.0;
+            hovered.target_opacity = 0.98;
+        }
+
+        // Compute flat tiled rects for Overview Zoom-Out mode
+        let mut overview_order: Vec<usize> = (0..self.nodes.len()).collect();
+        overview_order.sort_by(|&a, &b| {
+            let a_focus = self.focused_addr.as_deref() == Some(self.nodes[a].address.as_str());
+            let b_focus = self.focused_addr.as_deref() == Some(self.nodes[b].address.as_str());
+            b_focus
+                .cmp(&a_focus)
+                .then_with(|| {
+                    self.nodes[b]
+                        .rank
+                        .score
+                        .partial_cmp(&self.nodes[a].rank.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| self.nodes[a].address.cmp(&self.nodes[b].address))
+        });
+
+        let count = overview_order.len().max(1);
+        let cols = (count as f32 * (w / h)).sqrt().ceil().max(3.0).min(8.0) as usize;
+        let rows = count.div_ceil(cols).max(1);
+        let pad_x = 46.0;
+        let top_pad = 70.0;
+        let bot_pad = 54.0;
+        let gap = 12.0;
+        let usable_w = (w - pad_x * 2.0 - gap * (cols.saturating_sub(1) as f32)).max(200.0);
+        let usable_h =
+            (h - top_pad - bot_pad - gap * (rows.saturating_sub(1) as f32)).max(150.0);
+        let tile_w = usable_w / cols as f32;
+        let tile_h = (usable_h / rows as f32).min(155.0);
+
+        for (slot, &idx) in overview_order.iter().enumerate() {
+            let col = slot % cols;
+            let row = slot / cols;
+            let x0 = pad_x + col as f32 * (tile_w + gap);
+            let y0 = top_pad + row as f32 * (tile_h + gap);
+            self.nodes[idx].overview_quad = [
+                point(x0, y0),
+                point(x0 + tile_w, y0),
+                point(x0 + tile_w, y0 + tile_h),
+                point(x0, y0 + tile_h),
+            ];
+        }
+    }
+
+    pub(crate) fn next_incoming_address(&self) -> Option<String> {
+        self.nodes
+            .iter()
+            .filter(|n| {
+                self.focused_addr.as_deref() != Some(n.address.as_str()) && !n.is_dismissed_side
+            })
+            .max_by(|a, b| {
+                a.rank
+                    .score
+                    .partial_cmp(&b.rank.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|n| n.address.clone())
+            .or_else(|| {
+                self.dismissed_stack
+                    .iter()
+                    .find(|a| self.focused_addr.as_deref() != Some(a.as_str()))
+                    .cloned()
+            })
+            .or_else(|| {
+                self.nodes
+                    .iter()
+                    .find(|n| self.focused_addr.as_deref() != Some(n.address.as_str()))
+                    .map(|n| n.address.clone())
+            })
+    }
+
+    pub(crate) fn focus_session(&mut self, addr: String, cx: &mut Context<Self>) {
+        let already_on_plane = self.base_plane_addrs().iter().any(|a| a == &addr);
+        self.overview_mode = false;
+        self.dismissed_stack.retain(|a| a != &addr);
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.address == addr) {
+            node.simulated_waiting = false;
+            node.waiting_since = None;
+            if already_on_plane {
+                node.theta = 0.0;
+                node.theta_vel = 0.0;
+                node.target_theta = 0.0;
+                node.radius = 560.0;
+                node.radius_vel = 0.0;
+                node.elev_y = 165.0;
+                node.elev_vel = 0.0;
+                node.opacity = 0.96;
+            }
+        }
+        let same_addr = self.focused_addr.as_deref() == Some(addr.as_str());
+        self.focused_addr = Some(addr.clone());
+        self.dock_hover_addr = None;
+        self.last_peek_addr = None;
+        self.peek_t = 0.0;
+        self.peek_vel = 0.0;
+        self.selection_anchor = None;
+        self.selection_head = None;
+        self.selecting_mouse = false;
+        self.slash_selected = 0;
+        self.slash_dismissed_for = None;
+        self.slash_last_query = None;
+        self.refresh_project_slash_cmds_for(&addr);
+        if !addr.starts_with("tab:") {
+            if !same_addr {
+                if let Some(cached) = self.vt_frames.get(&addr).cloned() {
+                    self.focused_screen = cached.prompt_tail_text.clone();
+                    self.vt_frame = Some(cached);
+                } else {
+                    self.vt_frame = None;
+                    self.focused_screen = format!("Attaching {addr}…").into();
+                }
+            }
+        } else {
+            self.vt_frame = None;
+        }
+        self.sync_live_screen_target();
+        self.recompute_carousel_targets();
+        cx.notify();
+    }
+
+    pub(crate) fn wrap_through_back_seam(&mut self, addr: &str) {
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.address == addr) {
+            node.dismissed_at = None;
+            node.theta = -1.30;
+            node.theta_vel = 0.0;
+            node.radius = 1240.0;
+            node.radius_vel = 0.0;
+            node.opacity = 0.04;
+        }
+    }
+
+    pub(crate) fn dismiss_and_pull_next(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if let Some(cur) = self.focused_addr.clone() {
+            if let Some(node) = self.nodes.iter_mut().find(|n| n.address == cur) {
+                node.simulated_waiting = false;
+                node.waiting_since = None;
+                node.dismissed_at = Some((now, node.turn, node.raw_status.clone()));
+                // Launch the outgoing pane directly from dead-center out toward the right arc
+                node.theta = 0.0;
+                node.theta_vel = 1.15;
+                node.radius = 520.0;
+                node.opacity = 0.94;
+            }
+            self.dismissed_stack.retain(|a| a != &cur);
+            self.dismissed_stack.push(cur);
+        }
+
+        // Rolling wrap-around: once the right-side dismissed trail fills,
+        // oldest dismissed windows recycle quietly behind the horizon to the left queue.
+        let max_right_trail = (self.nodes.len() / 3).clamp(3, 8);
+        while self.dismissed_stack.len() > max_right_trail {
+            let recycled = self.dismissed_stack.remove(0);
+            self.wrap_through_back_seam(&recycled);
+        }
+
+        self.recompute_carousel_targets();
+        if let Some(next_addr) = self.next_incoming_address() {
+            if self.dismissed_stack.iter().any(|a| a == &next_addr) {
+                self.dismissed_stack.retain(|a| a != &next_addr);
+                self.wrap_through_back_seam(&next_addr);
+            }
+            self.focus_session(next_addr, cx);
+        } else {
+            self.focused_addr = None;
+            self.sync_live_screen_target();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn recall_dismissed(&mut self, cx: &mut Context<Self>) {
+        if let Some(prev) = self.dismissed_stack.pop() {
+            if let Some(cur) = self.focused_addr.clone() {
+                // Put current back into left queue without marking dismissed
+                let _ = cur;
+            }
+            self.focus_session(prev, cx);
+        }
+    }
+
+    pub(crate) fn simulate_waiting(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let candidate = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                self.focused_addr.as_deref() != Some(n.address.as_str())
+                    && n.effective_status() != EffectiveStatus::Waiting
+            })
+            .max_by_key(|(_, n)| {
+                let is_claude = if n.agent.as_ref() == "claude-code" {
+                    1_000_000
+                } else {
+                    0
+                };
+                is_claude + n.turn
+            })
+            .map(|(i, _)| i);
+
+        if let Some(idx) = candidate {
+            let addr = self.nodes[idx].address.clone();
+            self.dismissed_stack.retain(|a| a != &addr);
+            let node = &mut self.nodes[idx];
+            node.simulated_waiting = true;
+            node.waiting_since = Some(now);
+            node.dismissed_at = None;
+            self.recompute_carousel_targets();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn step_physics(&mut self, dt: f32) -> bool {
+        let stiffness = 95.0;
+        let damping = 16.5;
+        let mut moving = false;
+
+        let overview_target = if self.overview_mode { 1.0 } else { 0.0 };
+        let od = overview_target - self.overview_t;
+        let o_acc = od * 110.0 - self.overview_vel * 18.0;
+        self.overview_vel += o_acc * dt;
+        self.overview_t = (self.overview_t + self.overview_vel * dt).clamp(0.0, 1.0);
+        if od.abs() > 0.002 || self.overview_vel.abs() > 0.005 {
+            moving = true;
+        } else {
+            self.overview_t = overview_target;
+            self.overview_vel = 0.0;
+        }
+
+        let curtain_target = if self.curtain_down && !self.overview_mode {
+            1.0
+        } else {
+            0.0
+        };
+        let cd = curtain_target - self.curtain_t;
+        let c_acc = cd * 120.0 - self.curtain_vel * 19.0;
+        self.curtain_vel += c_acc * dt;
+        self.curtain_t = (self.curtain_t + self.curtain_vel * dt).clamp(0.0, 1.0);
+        if cd.abs() > 0.002 || self.curtain_vel.abs() > 0.005 {
+            moving = true;
+        } else {
+            self.curtain_t = curtain_target;
+            self.curtain_vel = 0.0;
+        }
+
+        if let Some(peek) = self.active_peek_addr() {
+            self.last_peek_addr = Some(peek);
+        }
+        let peek_target = if self.active_peek_addr().is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        let pd = peek_target - self.peek_t;
+        let p_acc = pd * 135.0 - self.peek_vel * 20.0;
+        self.peek_vel += p_acc * dt;
+        self.peek_t = (self.peek_t + self.peek_vel * dt).clamp(0.0, 1.0);
+        if pd.abs() > 0.002 || self.peek_vel.abs() > 0.005 {
+            moving = true;
+        } else {
+            self.peek_t = peek_target;
+            self.peek_vel = 0.0;
+            if peek_target == 0.0 && self.last_peek_addr.is_some() {
+                self.last_peek_addr = None;
+                self.sync_live_screen_target();
+            }
+        }
+
+        let vw = f32::from(self.viewport.width).max(800.0);
+        let vh = f32::from(self.viewport.height).max(560.0);
+        let cam = Camera::for_viewport(vw, vh);
+        let base_w = self.panel_w.clamp(360.0, (vw - 80.0).max(400.0));
+        let base_h = self.panel_h.clamp(260.0, (vh - 110.0).max(300.0));
+        let curtain_w = (vw - 36.0).max(520.0);
+        let curtain_h = (vh - 96.0).max(380.0);
+        let f_w = lerp_f32(base_w, curtain_w, self.curtain_t);
+        let f_h = lerp_f32(base_h, curtain_h, self.curtain_t);
+        let f_left = vw * 0.5 - f_w * 0.5;
+        let f_top = lerp_f32(vh * 0.50 - f_h * 0.5, 52.0, self.curtain_t);
+        let fovea_quad: [Point<f32>; 4] = [
+            point(f_left, f_top),
+            point(f_left + f_w, f_top),
+            point(f_left + f_w, f_top + f_h),
+            point(f_left, f_top + f_h),
+        ];
+
+        for node in &mut self.nodes {
+            let d_th = wrap_angle_diff(node.target_theta - node.theta);
+            let d_r = node.target_radius - node.radius;
+            let d_y = node.target_elev_y - node.elev_y;
+            let d_op = node.target_opacity - node.opacity;
+
+            if d_th.abs() <= 0.002
+                && d_r.abs() <= 0.6
+                && d_y.abs() <= 0.5
+                && d_op.abs() <= 0.005
+                && node.theta_vel.abs() <= 0.01
+                && node.radius_vel.abs() <= 1.0
+                && node.elev_vel.abs() <= 1.0
+            {
+                node.theta = node.target_theta;
+                node.theta_vel = 0.0;
+                node.radius = node.target_radius;
+                node.radius_vel = 0.0;
+                node.elev_y = node.target_elev_y;
+                node.elev_vel = 0.0;
+                node.opacity = node.target_opacity;
+            } else {
+                let a_th = d_th * stiffness - node.theta_vel * damping;
+                node.theta_vel += a_th * dt;
+                node.theta = wrap_angle(node.theta + node.theta_vel * dt);
+
+                let a_r = d_r * stiffness - node.radius_vel * damping;
+                node.radius_vel += a_r * dt;
+                node.radius += node.radius_vel * dt;
+
+                let a_y = d_y * stiffness - node.elev_vel * damping;
+                node.elev_vel += a_y * dt;
+                node.elev_y += node.elev_vel * dt;
+
+                node.opacity += d_op * (dt * 7.0).min(1.0);
+                moving = true;
+            }
+
+            // Compute projected 3D trapezoid and resting slot quad
+            let is_focused = self.focused_addr.as_deref() == Some(node.address.as_str());
+            let corners_3d =
+                cylinder_plane_corners(node.theta, node.radius, node.elev_y, 230.0, 150.0);
+            let rest_corners_3d =
+                cylinder_plane_corners(node.rest_theta, node.rest_radius, node.rest_elev_y, 230.0, 150.0);
+            let mut cyl_quad = [point(0.0, 0.0); 4];
+            let mut rest_quad = [point(0.0, 0.0); 4];
+            for i in 0..4 {
+                cyl_quad[i] = cam.project(corners_3d[i]).unwrap_or(point(0.0, cam.horizon_y));
+                rest_quad[i] = cam
+                    .project(rest_corners_3d[i])
+                    .unwrap_or(point(0.0, cam.horizon_y));
+            }
+            if is_focused && self.overview_t < 0.05 {
+                let approach = (1.0 - (node.theta.abs() / 0.55)).clamp(0.0, 1.0);
+                let smooth = approach * approach * (3.0 - 2.0 * approach);
+                for i in 0..4 {
+                    cyl_quad[i] = lerp_pt(cyl_quad[i], fovea_quad[i], smooth);
+                }
+            }
+            for i in 0..4 {
+                node.rendered_quad[i] = lerp_pt(cyl_quad[i], node.overview_quad[i], self.overview_t);
+                node.base_quad[i] = lerp_pt(rest_quad[i], node.overview_quad[i], self.overview_t);
+            }
+            node.depth_z = RING_CENTER_Z - node.radius * node.theta.cos();
+        }
+
+        moving
+    }
+
+    pub(crate) fn hit_test(&self, cursor: Point<Pixels>) -> Option<String> {
+        let p = point(f32::from(cursor.x), f32::from(cursor.y));
+        // Iterate front-to-back (smallest depth_z first)
+        let mut indices: Vec<usize> = (0..self.nodes.len()).collect();
+        indices.sort_by(|&a, &b| {
+            self.nodes[a]
+                .depth_z
+                .partial_cmp(&self.nodes[b].depth_z)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        for idx in indices {
+            let node = &self.nodes[idx];
+            if self.overview_t < 0.1
+                && self.focused_addr.as_deref() == Some(node.address.as_str())
+            {
+                continue;
+            }
+            if point_in_quad(p, &node.rendered_quad)
+                || (self.hovered_addr.as_deref() == Some(node.address.as_str())
+                    && point_in_quad(p, &node.base_quad))
+            {
+                return Some(node.address.clone());
+            }
+        }
+        None
+    }
+
+    // Actions
+    pub(crate) fn on_dismiss_next(
+        &mut self,
+        _: &DismissAndNext,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_and_pull_next(cx);
+    }
+
+    pub(crate) fn on_recall(&mut self, _: &RecallDismissed, _window: &mut Window, cx: &mut Context<Self>) {
+        self.recall_dismissed(cx);
+    }
+
+    pub(crate) fn on_toggle_overview(
+        &mut self,
+        _: &ToggleOverview,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.overview_mode = !self.overview_mode;
+        if self.overview_mode {
+            self.curtain_down = false;
+        }
+        self.recompute_carousel_targets();
+        cx.notify();
+    }
+
+    pub(crate) fn on_toggle_curtain(
+        &mut self,
+        _: &ToggleCurtain,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.curtain_down = !self.curtain_down;
+        if self.curtain_down {
+            self.overview_mode = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn on_toggle_show_tabs(
+        &mut self,
+        _: &ToggleShowTabs,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_chrome_tabs = !self.show_chrome_tabs;
+        self.sync_chrome_nodes();
+        cx.notify();
+    }
+
+    pub(crate) fn on_close_focused_tab(
+        &mut self,
+        _: &CloseFocusedTab,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(addr) = self.focused_addr.clone()
+            && let Some(tab) = self
+                .nodes
+                .iter()
+                .find(|n| n.address == addr)
+                .and_then(|n| match &n.origin {
+                    NodeOrigin::Chrome(t) => Some(t.clone()),
+                    NodeOrigin::Herdr => None,
+                })
+        {
+            self.close_chrome_tab(&tab, cx);
+        }
+    }
+
+    pub(crate) fn on_simulate_waiting(
+        &mut self,
+        _: &SimulateWaiting,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.simulate_waiting(cx);
+    }
+
+    pub(crate) fn on_refresh(&mut self, _: &RefreshFleet, _window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_now(cx);
+    }
+
+    pub(crate) fn clamp_panel_size(&mut self) {
+        let w = f32::from(self.viewport.width).max(800.0);
+        let h = f32::from(self.viewport.height).max(560.0);
+        self.panel_w = self.panel_w.clamp(360.0, (w - 80.0).max(400.0));
+        self.panel_h = self.panel_h.clamp(260.0, (h - 110.0).max(300.0));
+    }
+
+    pub(crate) fn set_focus_mode(&mut self, mode: FocusMode, cx: &mut Context<Self>) {
+        self.focus_mode = mode;
+        self.recompute_carousel_targets();
+        cx.notify();
+    }
+
+    pub(crate) fn adjust_fovea_size(&mut self, dw: f32, dh: f32, cx: &mut Context<Self>) {
+        self.panel_w += dw;
+        self.panel_h += dh;
+        self.clamp_panel_size();
+        save_persisted_state(self.panel_w, self.panel_h, Some(self.mono_font_family.as_ref()));
+        self.recompute_carousel_targets();
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_fovea_preset(&mut self, cx: &mut Context<Self>) {
+        let w = f32::from(self.viewport.width).max(800.0);
+        let h = f32::from(self.viewport.height).max(560.0);
+        if self.panel_w < w * 0.55 {
+            self.panel_w = w * 0.68;
+            self.panel_h = h * 0.70;
+        } else if self.panel_w < w * 0.86 {
+            self.panel_w = w * 0.94;
+            self.panel_h = h - 120.0;
+        } else {
+            self.panel_w = w * 0.48;
+            self.panel_h = h * 0.60;
+        }
+        self.clamp_panel_size();
+        save_persisted_state(self.panel_w, self.panel_h, Some(self.mono_font_family.as_ref()));
+        self.recompute_carousel_targets();
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_mono_font(&mut self, cx: &mut Context<Self>) {
+        let fallback_list = [
+            "Ubuntu Sans Mono",
+            "Aptos Mono",
+            "Noto Sans Mono",
+            "Ubuntu Mono",
+            "Liberation Mono",
+            "DejaVu Sans Mono",
+        ];
+        let choices: Vec<&str> = if self.available_mono_fonts.is_empty() {
+            fallback_list.to_vec()
+        } else {
+            self.available_mono_fonts.iter().map(String::as_str).collect()
+        };
+        let cur_idx = choices
+            .iter()
+            .position(|f| *f == self.mono_font_family.as_ref())
+            .unwrap_or(0);
+        let next = choices[(cur_idx + 1) % choices.len()];
+        self.mono_font_family = SharedString::from(next.to_string());
+        self.font_initialized = true;
+        save_persisted_state(self.panel_w, self.panel_h, Some(next));
+        self.send_feedback = Some((format!("Font: {next}").into(), Instant::now()));
+        cx.notify();
+    }
+
+    pub(crate) fn on_set_deep_focus(&mut self, _: &SetDeepFocus, _window: &mut Window, cx: &mut Context<Self>) {
+        self.set_focus_mode(FocusMode::DeepFocus, cx);
+    }
+
+    pub(crate) fn on_set_flow(&mut self, _: &SetFlow, _window: &mut Window, cx: &mut Context<Self>) {
+        self.set_focus_mode(FocusMode::Flow, cx);
+    }
+
+    pub(crate) fn on_set_poll_stack(&mut self, _: &SetPollStack, _window: &mut Window, cx: &mut Context<Self>) {
+        self.set_focus_mode(FocusMode::PollStack, cx);
+    }
+
+    pub(crate) fn on_shrink_fovea(&mut self, _: &ShrinkFovea, _window: &mut Window, cx: &mut Context<Self>) {
+        self.adjust_fovea_size(-80.0, -50.0, cx);
+    }
+
+    pub(crate) fn on_expand_fovea(&mut self, _: &ExpandFovea, _window: &mut Window, cx: &mut Context<Self>) {
+        self.adjust_fovea_size(80.0, 50.0, cx);
+    }
+
+    pub(crate) fn send_chrome_cmd(&self, action: &'static str, tab: &ChromeTab) {
+        let (lock, cvar) = &*self.chrome_cmd_queue;
+        if let Ok(mut guard) = lock.lock() {
+            guard.push_back(ChromeCommand {
+                action,
+                tab_id: tab.id,
+                window_id: tab.window_id,
+            });
+            cvar.notify_all();
+        }
+    }
+
+    pub(crate) fn close_chrome_tab(&mut self, tab: &ChromeTab, cx: &mut Context<Self>) {
+        self.send_chrome_cmd("close", tab);
+        let addr = format!("tab:{}", tab.id);
+        self.nodes.retain(|n| n.address != addr);
+        self.dismissed_stack.retain(|a| a != &addr);
+        if self.focused_addr.as_deref() == Some(addr.as_str()) {
+            self.focused_addr = None;
+            if let Some(next_addr) = self.next_incoming_address() {
+                self.focus_session(next_addr, cx);
+                return;
+            }
+            self.sync_live_screen_target();
+        }
+        self.recompute_carousel_targets();
+        cx.notify();
+    }
+
+    pub(crate) fn chrome_snapshot(&self) -> (Vec<ChromeTab>, bool, u64) {
+        let Ok(guard) = self.chrome_shared.lock() else {
+            return (Vec::new(), false, 0);
+        };
+        let connected = guard
+            .last_seen
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(15));
+        (guard.tabs.clone(), connected, guard.revision)
+    }
+
+    pub(crate) fn related_tabs_for(&self, node: &CarouselNode) -> Vec<(ChromeTab, SharedString)> {
+        let (tabs, _, _) = self.chrome_snapshot();
+        match_related_tabs(node, self.focused_screen.as_ref(), &tabs)
+    }
+
+    pub(crate) fn maybe_auto_bring_tab(&mut self, addr: &str) {
+        if !self.auto_bring_tab || self.auto_brought_for_addr.as_deref() == Some(addr) {
+            return;
+        }
+        if let Some(node) = self.nodes.iter().find(|n| n.address == addr)
+            && let Some((tab, _)) = self.related_tabs_for(node).first()
+        {
+            self.send_chrome_cmd("focus", tab);
+            self.auto_brought_for_addr = Some(addr.to_string());
+        }
+    }
+
+    pub(crate) fn on_bring_related_tab(
+        &mut self,
+        _: &BringRelatedTab,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(addr) = self.focused_addr.as_deref()
+            && let Some(node) = self.nodes.iter().find(|n| n.address == addr)
+        {
+            match &node.origin {
+                NodeOrigin::Chrome(tab) => {
+                    self.send_chrome_cmd("focus", tab);
+                    cx.notify();
+                }
+                NodeOrigin::Herdr => {
+                    if let Some((tab, _)) = self.related_tabs_for(node).first() {
+                        self.send_chrome_cmd("focus", tab);
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn on_toggle_auto_bring(
+        &mut self,
+        _: &ToggleAutoBring,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.auto_bring_tab = !self.auto_bring_tab;
+        if self.auto_bring_tab
+            && let Some(addr) = self.focused_addr.clone()
+        {
+            self.auto_brought_for_addr = None;
+            self.maybe_auto_bring_tab(&addr);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn related_cluster_nodes(&self, focused: &CarouselNode) -> Vec<(&'static str, CarouselNode)> {
+        if focused.is_chrome() {
+            return Vec::new();
+        }
+        let mut out: Vec<(&'static str, CarouselNode)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        seen.insert(focused.address.clone());
+
+        if let Some(parent_addr) = focused.parent.as_deref()
+            && let Some(p) = self.nodes.iter().find(|n| n.address == parent_addr && !n.is_chrome())
+        {
+            seen.insert(p.address.clone());
+            out.push(("PARENT", p.clone()));
+        }
+
+        for n in &self.nodes {
+            if !n.is_chrome()
+                && !seen.contains(&n.address)
+                && n.parent.as_deref() == Some(focused.address.as_str())
+            {
+                seen.insert(n.address.clone());
+                out.push(("CHILD", n.clone()));
+                if out.len() >= 6 {
+                    return out;
+                }
+            }
+        }
+
+        if let Some(parent_addr) = focused.parent.as_deref() {
+            for n in &self.nodes {
+                if !n.is_chrome()
+                    && !seen.contains(&n.address)
+                    && n.parent.as_deref() == Some(parent_addr)
+                {
+                    seen.insert(n.address.clone());
+                    out.push(("PEER", n.clone()));
+                    if out.len() >= 6 {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
