@@ -1464,6 +1464,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fovea"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "gpui_platform",
+ "serde",
+ "serde_json",
+ "vt100",
+]
+
+[[package]]
 name = "freetype-sys"
 version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1761,17 +1772,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "gpui-playground"
-version = "0.1.0"
-dependencies = [
- "gpui",
- "gpui_platform",
- "serde",
- "serde_json",
- "vt100",
 ]
 
 [[package]]

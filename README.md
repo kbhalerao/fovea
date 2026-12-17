@@ -1,6 +1,6 @@
-# GPUI Playground (`gpui 0.3.0`)
+# Fovea
 
-A standalone starter project for learning **GPUI** — Zed's GPU-accelerated, hybrid immediate/retained-mode UI framework for Rust.
+A GPU-accelerated spatial attention cockpit for live `herdr` agent fleets, built with **GPUI (`0.3.0`)** — Zed's hybrid immediate/retained-mode UI framework for Rust. Features the Horizon 3D cylindrical carousel, the Fovea gravity lens, a Chrome tab bridge, and standalone GPUI examples.
 
 > **Toolchain note:** `rust-toolchain.toml` pins Rust `1.100.0` (matching upstream `zed-industries/gpui`), which `gpui-macros 0.3.0` requires.
 
@@ -39,7 +39,7 @@ GPUI projects typically build trees using one of two patterns — both are inclu
 `horizon` runs a local HTTP bridge on `127.0.0.1:47821`. To stream open Chrome tabs and focus/pop out related tabs directly from the Fovea:
 
 1. Open `chrome://extensions` in Google Chrome and enable **Developer mode**.
-2. Click **Load unpacked** and select `/home/kaustubh/Documents/gpui/chrome-bridge`.
+2. Click **Load unpacked** and select `chrome-bridge/`.
 3. Horizon matches tabs automatically by terminal URLs, workspace/repo name, or explicit `herdr` labels:
    ```sh
    hc label t17 ref_url=http://localhost:3000

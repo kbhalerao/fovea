@@ -1,8 +1,9 @@
 [package]
-name = "gpui-playground"
+name = "fovea"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+description = "GPU-accelerated spatial attention cockpit for live herdr agent fleets, built with GPUI"
 
 [dependencies]
 gpui = "0.3.0"
