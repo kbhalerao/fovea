@@ -1195,6 +1195,16 @@ impl Render for FoveaApp {
                         is_pinned,
                         slot_num,
                     } => {
+                        let pane_tabs = if is_peek || node.is_chrome() {
+                            Vec::new()
+                        } else {
+                            let screen = self
+                                .vt_frames
+                                .get(&node.address)
+                                .map(|f| f.prompt_tail_text.clone())
+                                .unwrap_or_default();
+                            match_related_tabs(&node, screen.as_ref(), &chrome_tabs)
+                        };
                         let border_col: Hsla = if is_peek {
                             rgb(0x61afef).into()
                         } else if is_pinned {
@@ -1243,6 +1253,7 @@ impl Render for FoveaApp {
                                     is_pinned,
                                     compact_font,
                                     slot_num,
+                                    pane_tabs,
                                     cx,
                                 )),
                         );

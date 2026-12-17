@@ -442,9 +442,9 @@ impl FoveaApp {
                 el.child(row)
             })
             // Related Chrome Tabs bar (shown only when matching tabs exist)
-            .when(!is_multi_pane && !related_tabs.is_empty(), |el| {
+            .when(!related_tabs.is_empty(), |el| {
                 let mut bar = div()
-                    .h(px(34.0))
+                    .h(px(if is_multi_pane { 28.0 } else { 34.0 }))
                     .px_4()
                     .bg(rgb(0x111622))
                     .border_b_1()
@@ -455,83 +455,11 @@ impl FoveaApp {
                     .items_center()
                     .gap_2();
 
-                let mut tabs_row = div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .gap_1p5();
-                for (tab, reason) in related_tabs {
-                    let short_title = truncate_chars(
-                        if tab.title.is_empty() {
-                            &tab.url
-                        } else {
-                            &tab.title
-                        },
-                        28,
-                    );
-                    let focus_tab = tab.clone();
-                    let pop_tab = tab.clone();
-                    let close_tab = tab;
-                    tabs_row = tabs_row.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .rounded_sm()
-                            .bg(rgb(0x1b2333))
-                            .border_1()
-                            .border_color(rgb(0x94e2d5).alpha(0.45))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("tab-focus-{}", focus_tab.id)))
-                                    .px_2()
-                                    .py_0p5()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .text_color(rgb(0x94e2d5))
-                                    .hover(|s| s.bg(rgb(0x253047)))
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        this.send_chrome_cmd("focus", &focus_tab);
-                                    }))
-                                    .child(format!("Tab: {short_title} ({reason})")),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("tab-pop-{}", pop_tab.id)))
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .border_l_1()
-                                    .border_color(rgb(0x2d384f))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .text_color(rgb(0xa6adc8))
-                                    .hover(|s| s.bg(rgb(0x253047)).text_color(gpui::white()))
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        this.send_chrome_cmd("popout", &pop_tab);
-                                    }))
-                                    .child("↗"),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("tab-close-{}", close_tab.id)))
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .border_l_1()
-                                    .border_color(rgb(0x2d384f))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .text_color(rgb(0xa6adc8))
-                                    .hover(|s| s.bg(rgb(0x3a2029)).text_color(rgb(0xf38ba8)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.close_chrome_tab(&close_tab, cx);
-                                    }))
-                                    .child("×"),
-                            ),
-                    );
-                }
+                let tabs_row = self.render_tab_pills(&node.address, related_tabs, is_multi_pane, cx);
 
-                bar = bar.child(tabs_row).child(cockpit_btn(
+                bar = bar.child(tabs_row);
+                if !is_multi_pane {
+                    bar = bar.child(cockpit_btn(
                     "btn-auto-bring",
                     if self.auto_bring_tab {
                         "Auto-bring: ON (Alt+A)"
@@ -551,6 +479,7 @@ impl FoveaApp {
                         cx.notify();
                     }),
                 ));
+                }
 
                 el.child(bar)
             })
@@ -1442,6 +1371,98 @@ impl FoveaApp {
             .into_any_element()
     }
 
+    /// Pill row of Chrome tabs matched to one session. `compact` drops the match reason
+    /// for the narrow multi-pane panels.
+    pub(super) fn render_tab_pills(
+        &self,
+        pane_addr: &str,
+        related_tabs: Vec<(ChromeTab, SharedString)>,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut tabs_row = div()
+            .flex_1()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap_1p5();
+        for (tab, reason) in related_tabs {
+            let short_title = truncate_chars(
+                if tab.title.is_empty() {
+                    &tab.url
+                } else {
+                    &tab.title
+                },
+                if compact { 20 } else { 28 },
+            );
+            let label = if compact {
+                short_title
+            } else {
+                format!("Tab: {short_title} ({reason})")
+            };
+            let focus_tab = tab.clone();
+            let pop_tab = tab.clone();
+            let close_tab = tab;
+            tabs_row = tabs_row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .rounded_sm()
+                    .bg(rgb(0x1b2333))
+                    .border_1()
+                    .border_color(rgb(0x94e2d5).alpha(0.45))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("tab-focus-{pane_addr}-{}", focus_tab.id)))
+                            .px_2()
+                            .py_0p5()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(rgb(0x94e2d5))
+                            .hover(|s| s.bg(rgb(0x253047)))
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.send_chrome_cmd("focus", &focus_tab);
+                            }))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("tab-pop-{pane_addr}-{}", pop_tab.id)))
+                            .px_1p5()
+                            .py_0p5()
+                            .border_l_1()
+                            .border_color(rgb(0x2d384f))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(rgb(0xa6adc8))
+                            .hover(|s| s.bg(rgb(0x253047)).text_color(gpui::white()))
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.send_chrome_cmd("popout", &pop_tab);
+                            }))
+                            .child("↗"),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("tab-close-{pane_addr}-{}", close_tab.id)))
+                            .px_1p5()
+                            .py_0p5()
+                            .border_l_1()
+                            .border_color(rgb(0x2d384f))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(rgb(0xa6adc8))
+                            .hover(|s| s.bg(rgb(0x3a2029)).text_color(rgb(0xf38ba8)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_chrome_tab(&close_tab, cx);
+                            }))
+                            .child("×"),
+                    ),
+            );
+        }
+        tabs_row
+    }
+
     pub(super) fn render_plane_secondary_card(
         &self,
         node: CarouselNode,
@@ -1449,6 +1470,7 @@ impl FoveaApp {
         is_pinned: bool,
         compact_font: bool,
         slot_num: Option<usize>,
+        related_tabs: Vec<(ChromeTab, SharedString)>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let addr = node.address.clone();
@@ -1824,6 +1846,20 @@ impl FoveaApp {
                             }),
                     ),
             )
+            .when(!related_tabs.is_empty(), |el| {
+                el.child(
+                    div()
+                        .h(px(28.0))
+                        .px_3()
+                        .bg(rgb(0x111622))
+                        .border_b_1()
+                        .border_color(rgb(0x23293a))
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .child(self.render_tab_pills(&addr, related_tabs, true, cx)),
+                )
+            })
             .child(body)
             .into_any_element()
     }
