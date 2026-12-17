@@ -1210,7 +1210,7 @@ impl FoveaApp {
                     move |bounds, (cell_w, cell_h, base_font), window, cx| {
                         paint_vt_frame(
                             bounds,
-                            frame_opt.as_ref(),
+                            frame_opt.as_deref(),
                             &fallback_msg,
                             term_font_px,
                             cell_w,
@@ -1636,7 +1636,7 @@ impl FoveaApp {
                         move |bounds, (font_size, cell_w, cell_h, base_font), window, cx| {
                             paint_vt_frame(
                                 bounds,
-                                frame_opt.as_ref(),
+                                frame_opt.as_deref(),
                                 &fallback_msg,
                                 font_size,
                                 cell_w,

@@ -363,11 +363,13 @@ pub(crate) fn snapshot_vt_screen(addr: &str, parser: &vt100::Parser, rev: u64) -
             } else {
                 &raw_contents
             };
-            let clean_piece: String = piece
-                .chars()
-                .map(|ch| if ch == '\n' || ch == '\r' || ch == '\0' { ' ' } else { ch })
-                .collect();
-            let piece_str = if clean_piece.is_empty() { " " } else { clean_piece.as_str() };
+            let clean_piece: String;
+            let piece_str = if piece.contains(['\n', '\r', '\0']) {
+                clean_piece = piece.replace(['\n', '\r', '\0'], " ");
+                clean_piece.as_str()
+            } else {
+                piece
+            };
             plain_cells.push(piece_str.to_string());
             row_plain.push_str(piece_str);
 
@@ -636,7 +638,7 @@ pub(crate) struct PtyState {
 pub(crate) struct LiveTerminalShared {
     pub(crate) writer: Mutex<Option<BufWriter<ChildStdin>>>,
     pub(crate) state: Mutex<PtyState>,
-    pub(crate) latest_frames: Mutex<(u64, HashMap<String, VtFrame>)>,
+    pub(crate) latest_frames: Mutex<(u64, HashMap<String, Arc<VtFrame>>)>,
     pub(crate) latest_cv: Condvar,
     pub(crate) wake_cv: Condvar,
     pub(crate) stop: AtomicBool,
@@ -652,7 +654,7 @@ impl LiveTerminalHandle {
         let frame = snapshot_vt_screen(addr, parser, rev);
         if let Ok(mut latest) = self.0.latest_frames.lock() {
             latest.0 = rev;
-            latest.1.insert(addr.to_string(), frame);
+            latest.1.insert(addr.to_string(), Arc::new(frame));
             self.0.latest_cv.notify_one();
         }
     }

@@ -1,4 +1,9 @@
-use std::{collections::HashMap, process::Command};
+use std::{
+    collections::HashMap,
+    io::Read,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
 
 use serde::Deserialize;
 
@@ -33,14 +38,45 @@ pub(crate) struct HcTerminal {
     pub(crate) labels: HashMap<String, String>,
 }
 
+const HC_LS_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub(crate) fn fetch_hc_ls() -> Result<HcLsOutput, String> {
-    let out = Command::new("hc")
+    let mut child = Command::new("hc")
         .arg("ls")
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("failed to run `hc ls`: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("`hc ls` exited {}: {}", out.status, err.trim()));
+    // Drain stdout on its own thread so a large listing cannot fill the pipe and stall the child.
+    let mut stdout = child.stdout.take().ok_or("`hc ls` has no stdout")?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).map(|_| buf)
+    });
+    let deadline = Instant::now() + HC_LS_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("`hc ls` timed out after {}s", HC_LS_TIMEOUT.as_secs()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => return Err(format!("failed to wait for `hc ls`: {e}")),
+        }
+    };
+    let stdout = reader
+        .join()
+        .map_err(|_| "`hc ls` reader panicked".to_string())?
+        .map_err(|e| format!("failed to read `hc ls` output: {e}"))?;
+    if !status.success() {
+        let mut err = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut err);
+        }
+        return Err(format!("`hc ls` exited {status}: {}", err.trim()));
     }
-    serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid `hc ls` JSON: {e}"))
+    serde_json::from_slice(&stdout).map_err(|e| format!("invalid `hc ls` JSON: {e}"))
 }

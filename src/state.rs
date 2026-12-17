@@ -87,8 +87,12 @@ pub(crate) fn save_persisted_state(state: &FoveaPersistedState) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    // Write then rename, so a crash mid-write cannot leave a truncated state file.
     if let Ok(json) = serde_json::to_vec(state) {
-        let _ = std::fs::write(path, json);
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
     }
 }
 

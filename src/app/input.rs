@@ -107,9 +107,9 @@ impl FoveaApp {
 
     pub(crate) fn vt_frame_for(&self, addr: &str) -> Option<&crate::vt::VtFrame> {
         self.vt_frame
-            .as_ref()
+            .as_deref()
             .filter(|f| f.addr == addr)
-            .or_else(|| self.vt_frames.get(addr))
+            .or_else(|| self.vt_frames.get(addr).map(|f| &**f))
     }
 
     pub(crate) fn pixel_to_cell_for(&self, addr: &str, pos: Point<Pixels>) -> Option<(usize, usize)> {

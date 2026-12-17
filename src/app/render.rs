@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::{rc::Rc, time::Instant};
 
 use gpui::{
     Bounds, Context, CursorStyle, FontWeight, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -41,7 +41,7 @@ impl Render for FoveaApp {
             self.recompute_carousel_targets();
         }
 
-        let (_, _, chrome_rev) = self.chrome_snapshot();
+        let (chrome_tabs, chrome_connected, chrome_rev) = self.chrome_snapshot();
         if chrome_rev != self.last_chrome_rev {
             self.sync_chrome_nodes();
         }
@@ -100,7 +100,6 @@ impl Render for FoveaApp {
             })
             .unwrap_or_default();
 
-        let (chrome_tabs, chrome_connected, _) = self.chrome_snapshot();
         let focused_tabs: Vec<(ChromeTab, SharedString)> = focused_node
             .as_ref()
             .filter(|n| !n.is_chrome())
@@ -143,10 +142,11 @@ impl Render for FoveaApp {
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
         });
+        let draw_nodes = Rc::new(draw_nodes);
 
         let hovered_addr_copy = self.hovered_addr.clone();
         let skip_3d_copy = skip_3d_addrs.clone();
-        let canvas_nodes = draw_nodes.clone();
+        let canvas_nodes = Rc::clone(&draw_nodes);
 
         let background_mode = self.background_mode;
         let backdrop_opacity = self.backdrop_opacity;
@@ -353,7 +353,7 @@ impl Render for FoveaApp {
                         }
 
                         // Depth-sorted angled window planes
-                        for node in &canvas_nodes {
+                        for node in canvas_nodes.iter() {
                             if overview_t < 0.05
                                 && card_alpha > 0.96
                                 && skip_3d_copy.iter().any(|a| a == &node.address)
@@ -472,7 +472,7 @@ impl Render for FoveaApp {
         if curtain_t < 0.96 {
             let fovea_x0 = panel_left;
             let fovea_x1 = panel_left + panel_w;
-            for node in &draw_nodes {
+            for node in draw_nodes.iter() {
                 if overview_t < 0.05 && skip_3d_addrs.iter().any(|a| a == &node.address) && card_alpha > 0.90 {
                     continue;
                 }
@@ -620,7 +620,7 @@ impl Render for FoveaApp {
                                         move |bounds, (font_size, cell_w, cell_h, base_font), window, cx| {
                                             paint_vt_frame(
                                                 bounds,
-                                                frame_opt.as_ref(),
+                                                frame_opt.as_deref(),
                                                 &fallback_msg,
                                                 font_size,
                                                 cell_w,
@@ -1337,7 +1337,7 @@ impl Render for FoveaApp {
                                             move |bounds, (font_size, cell_w, cell_h, base_font), window, cx| {
                                                 paint_vt_frame(
                                                     bounds,
-                                                    frame_opt.as_ref(),
+                                                    frame_opt.as_deref(),
                                                     &fallback_msg,
                                                     font_size,
                                                     cell_w,
