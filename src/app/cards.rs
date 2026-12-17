@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use gpui::{
@@ -31,6 +31,7 @@ impl FoveaApp {
         allow_vt_resize: bool,
         zen_fullscreen: bool,
         is_multi_pane: bool,
+        slot_num: Option<usize>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         if let NodeOrigin::Chrome(ref tab) = node.origin {
@@ -223,6 +224,21 @@ impl FoveaApp {
                             .flex()
                             .items_center()
                             .gap_2()
+                            .when_some(slot_num, |row, n| {
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(0x16243d))
+                                        .border_1()
+                                        .border_color(rgb(0x61afef))
+                                        .text_size(px(sm_px))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0x89b4fa))
+                                        .child(format!("Alt+{n}")),
+                                )
+                            })
                             .child(div().size_2p5().rounded_full().bg(status.color()))
                             .child(
                                 div()
@@ -940,8 +956,7 @@ impl FoveaApp {
                                             sm_px,
                                             cx.listener(|this, _, _, cx| {
                                                 if this.copy_selection(cx) {
-                                                    this.selection_anchor = None;
-                                                    this.selection_head = None;
+                                                    this.clear_selection();
                                                 }
                                             }),
                                         ))
@@ -1034,8 +1049,13 @@ impl FoveaApp {
             .filter(|f| f.addr == expected_addr)
             .cloned();
         let scrollback_offset = frame_opt.as_ref().map(|f| f.scrollback_offset).unwrap_or(0);
-        let selection = self.normalized_selection();
+        let selection = self.selection_for(expected_addr);
         let term_bounds_ref = Arc::clone(&self.term_bounds);
+        let pane_layouts_ref = Arc::clone(&self.pane_vt_layouts);
+        let layout_addr = expected_addr.to_string();
+        let mdown_addr = layout_addr.clone();
+        let mmove_addr = layout_addr.clone();
+        let mup_addr = layout_addr.clone();
         let live_terminal = self.live_terminal.clone();
         let entity = cx.entity().clone();
         let fallback_msg = self.focused_screen.clone();
@@ -1056,66 +1076,32 @@ impl FoveaApp {
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    let Some((r, c)) = this.pixel_to_cell(ev.position) else {
-                        return;
-                    };
-                    let now = Instant::now();
-                    let clicks = match this.last_click {
-                        Some((prev_t, pr, pc, count))
-                            if now.duration_since(prev_t) < Duration::from_millis(380)
-                                && pr == r
-                                && pc == c =>
-                        {
-                            (count % 3) + 1
-                        }
-                        _ => 1,
-                    };
-                    this.last_click = Some((now, r, c, clicks));
-                    if clicks == 2 {
-                        this.select_word_at(r, c);
-                        this.selecting_mouse = false;
-                    } else if clicks == 3 {
-                        if let Some(frame) = this.vt_frame.as_ref()
-                            && let Some(row_data) = frame.lines.get(r)
-                        {
-                            let end_c = row_data.plain_cells.len().saturating_sub(1);
-                            this.selection_anchor = Some((r, 0));
-                            this.selection_head = Some((r, end_c));
-                        }
-                        this.selecting_mouse = false;
-                    } else {
-                        this.selection_anchor = Some((r, c));
-                        this.selection_head = Some((r, c));
-                        this.selecting_mouse = true;
-                    }
-                    cx.notify();
+                    this.handle_vt_mouse_down(&mdown_addr, ev, cx);
                 }),
             )
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                if !this.selecting_mouse {
-                    return;
-                }
-                cx.stop_propagation();
-                if let Some((r, c)) = this.pixel_to_cell(ev.position)
-                    && this.selection_head != Some((r, c))
-                {
-                    this.selection_head = Some((r, c));
-                    cx.notify();
-                }
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.paste_clipboard_into(None, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.handle_vt_right_click(None, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                this.handle_vt_mouse_move(&mmove_addr, ev, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if this.selecting_mouse {
-                        this.selecting_mouse = false;
-                        if this.selection_anchor == this.selection_head {
-                            this.selection_anchor = None;
-                            this.selection_head = None;
-                        }
-                        cx.notify();
-                    }
+                cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                    this.handle_vt_mouse_up(&mup_addr, false, cx);
                 }),
             )
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
@@ -1146,6 +1132,9 @@ impl FoveaApp {
                         let base_font = terminal_mono_font(target_family.clone());
                         let (measured_w, cell_h) =
                             measure_mono_cell(window, &base_font, term_font_px);
+                        if let Ok(mut layouts) = pane_layouts_ref.lock() {
+                            layouts.insert(layout_addr.clone(), (bounds, measured_w, cell_h, 0));
+                        }
                         if allow_vt_resize {
                             let usable_w = (f32::from(bounds.size.width) - 20.0).max(120.0);
                             let usable_h = (f32::from(bounds.size.height) - 16.0).max(80.0);
@@ -1420,6 +1409,7 @@ impl FoveaApp {
         is_peek: bool,
         is_pinned: bool,
         compact_font: bool,
+        slot_num: Option<usize>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let addr = node.address.clone();
@@ -1525,18 +1515,63 @@ impl FoveaApp {
                 let fallback_msg: SharedString =
                     format!("Streaming live output from {} ({})…", node.label, node.address).into();
                 let preferred_px = if compact_font {
-                    (self.term_font_px - 3.0).max(12.5)
+                    (self.term_font_px - 2.0).max(12.5)
                 } else {
-                    (self.term_font_px - 2.0).max(13.0)
+                    self.term_font_px
                 };
                 let mono_family = self.mono_font_family.clone();
-                div()
+                let pane_layouts_ref = Arc::clone(&self.pane_vt_layouts);
+                let layout_addr = node.address.clone();
+                let sec_selection = self.selection_for(&node.address);
+                let prepaint_frame = frame_opt.clone();
+                let mdown_addr = node.address.clone();
+                let mmove_addr = node.address.clone();
+                let mup_addr = node.address.clone();
+                let mid_addr = node.address.clone();
+                let right_addr = node.address.clone();
+                let mut vp = div()
+                    .id(SharedString::from(format!("sec-vt-{addr}")))
                     .flex_1()
                     .bg(rgb(0x13161b))
-                    .overflow_hidden()
-                    .child(
-                        canvas(
-                            move |bounds, window, _cx| {
+                    .overflow_hidden();
+                if !is_peek {
+                    vp = vp
+                        .cursor(CursorStyle::IBeam)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.handle_vt_mouse_down(&mdown_addr, ev, cx);
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.paste_clipboard_into(Some(mid_addr.clone()), cx);
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.handle_vt_right_click(Some(right_addr.clone()), cx);
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                            this.handle_vt_mouse_move(&mmove_addr, ev, cx);
+                        }))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                                this.handle_vt_mouse_up(&mup_addr, true, cx);
+                            }),
+                        );
+                }
+                vp.child(
+                    canvas(
+                        move |bounds, window, _cx| {
+                            let (font_size, cell_w, cell_h, base_font) =
                                 crate::vt::fit_vt_cell_layout(
                                     f32::from(bounds.size.width),
                                     frame_cols,
@@ -1544,42 +1579,51 @@ impl FoveaApp {
                                     8.5,
                                     mono_family.clone(),
                                     window,
-                                )
-                            },
-                            move |bounds, (font_size, cell_w, cell_h, base_font), window, cx| {
-                                paint_vt_frame(
-                                    bounds,
-                                    frame_opt.as_ref(),
-                                    &fallback_msg,
-                                    font_size,
-                                    cell_w,
-                                    cell_h,
-                                    &base_font,
-                                    None,
-                                    true,
-                                    window,
-                                    cx,
                                 );
-                            },
-                        )
-                        .size_full(),
+                            let start_row = prepaint_frame
+                                .as_ref()
+                                .map(|f| crate::vt::vt_start_row(bounds, f, cell_h, true))
+                                .unwrap_or(0);
+                            if let Ok(mut layouts) = pane_layouts_ref.lock() {
+                                layouts.insert(
+                                    layout_addr.clone(),
+                                    (bounds, cell_w, cell_h, start_row),
+                                );
+                            }
+                            (font_size, cell_w, cell_h, base_font)
+                        },
+                        move |bounds, (font_size, cell_w, cell_h, base_font), window, cx| {
+                            paint_vt_frame(
+                                bounds,
+                                frame_opt.as_ref(),
+                                &fallback_msg,
+                                font_size,
+                                cell_w,
+                                cell_h,
+                                &base_font,
+                                sec_selection,
+                                true,
+                                window,
+                                cx,
+                            );
+                        },
                     )
-                    .into_any_element()
+                    .size_full(),
+                )
+                .into_any_element()
             }
         };
+
+        let has_sec_selection = !is_peek && self.selection_for(&addr).is_some();
 
         div()
             .id(SharedString::from(format!("plane-sec-{addr}")))
             .size_full()
             .flex()
             .flex_col()
-            .when(!is_peek, |el| {
-                el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                    this.focus_session(focus_addr.clone(), cx);
-                }))
-            })
             .child(
                 div()
+                    .id(SharedString::from(format!("plane-sec-hdr-{addr}")))
                     .px_3()
                     .py_2()
                     .bg(rgb(0x181d2c))
@@ -1589,6 +1633,11 @@ impl FoveaApp {
                     .justify_between()
                     .items_center()
                     .gap_2()
+                    .when(!is_peek, |el| {
+                        el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                            this.focus_session(focus_addr.clone(), cx);
+                        }))
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -1596,6 +1645,21 @@ impl FoveaApp {
                             .items_center()
                             .gap_1p5()
                             .overflow_hidden()
+                            .when_some(slot_num, |row, n| {
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(0x1d2333))
+                                        .border_1()
+                                        .border_color(rgb(0x33405c))
+                                        .text_size(px((self.ui_font_px - 2.5).max(10.5)))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0x9aa7c7))
+                                        .child(format!("Alt+{n}")),
+                                )
+                            })
                             .child(div().size_2().rounded_full().bg(accent))
                             .child(render_node_badge(&node, 16.0))
                             .child(
@@ -1634,6 +1698,32 @@ impl FoveaApp {
                                     .text_color(tag_col)
                                     .child(tag_label),
                             )
+                            .when(has_sec_selection, |row| {
+                                let copy_id = SharedString::from(format!("sec-copy-{addr}"));
+                                row.child(
+                                    div()
+                                        .id(copy_id)
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(0x1f3654))
+                                        .border_1()
+                                        .border_color(rgb(0x61afef))
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0x89b4fa))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(0x2b4b75)))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if this.copy_selection(cx) {
+                                                this.clear_selection();
+                                            }
+                                        }))
+                                        .child("Copy"),
+                                )
+                            })
                             .child(
                                 div()
                                     .id(SharedString::from(format!("sec-pin-{pin_addr}")))

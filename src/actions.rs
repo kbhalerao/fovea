@@ -25,6 +25,8 @@ actions!(
         ToggleSettings,
         ToggleDock,
         UnpinAll,
+        NextPinned,
+        PrevPinned,
         SelectRelated1,
         SelectRelated2,
         SelectRelated3,

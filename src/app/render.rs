@@ -219,6 +219,8 @@ impl Render for FoveaApp {
             .on_action(cx.listener(Self::on_toggle_settings))
             .on_action(cx.listener(Self::on_toggle_dock))
             .on_action(cx.listener(Self::on_unpin_all))
+            .on_action(cx.listener(Self::on_next_pinned))
+            .on_action(cx.listener(Self::on_prev_pinned))
             .on_action(cx.listener(Self::on_select_related_1))
             .on_action(cx.listener(Self::on_select_related_2))
             .on_action(cx.listener(Self::on_select_related_3))
@@ -272,6 +274,9 @@ impl Render for FoveaApp {
                     }
                     if this.selecting_mouse {
                         this.selecting_mouse = false;
+                        if this.selection_anchor == this.selection_head {
+                            this.clear_selection();
+                        }
                         cx.notify();
                     }
                 }),
@@ -284,6 +289,9 @@ impl Render for FoveaApp {
                     }
                     if this.selecting_mouse {
                         this.selecting_mouse = false;
+                        if this.selection_anchor == this.selection_head {
+                            this.clear_selection();
+                        }
                         cx.notify();
                     }
                 }),
@@ -1001,18 +1009,19 @@ impl Render for FoveaApp {
 
             // Build (node_opt, (x, y, w, h), alpha, is_focused, is_peek, is_pinned) slots
             enum PlaneSlotKind {
-                Focused(Option<CarouselNode>),
+                Focused(Option<CarouselNode>, Option<usize>),
                 Secondary {
                     node: CarouselNode,
                     is_peek: bool,
                     is_pinned: bool,
+                    slot_num: Option<usize>,
                 },
             }
             let mut plane_slots: Vec<(PlaneSlotKind, (f32, f32, f32, f32), f32)> = Vec::new();
             let mut primary_rect = (card_left.max(dock_clear_x), panel_top, panel_w.min(stage_w), panel_h);
 
             if base_plane_addrs.is_empty() {
-                plane_slots.push((PlaneSlotKind::Focused(None), primary_rect, card_alpha));
+                plane_slots.push((PlaneSlotKind::Focused(None, None), primary_rect, card_alpha));
             } else if base_plane_addrs.len() == 1 {
                 let addr0 = &base_plane_addrs[0];
                 let n0 = self.nodes.iter().find(|n| &n.address == addr0).cloned();
@@ -1037,6 +1046,7 @@ impl Render for FoveaApp {
                                 node: p_node,
                                 is_peek: true,
                                 is_pinned: false,
+                                slot_num: None,
                             },
                             peek_rect,
                             card_alpha * self.peek_t,
@@ -1048,15 +1058,16 @@ impl Render for FoveaApp {
                 };
                 let is_f = self.focused_addr.as_deref() == Some(addr0.as_str());
                 let kind0 = if is_f || n0.is_none() {
-                    PlaneSlotKind::Focused(n0)
+                    PlaneSlotKind::Focused(n0, None)
                 } else if let Some(node) = n0 {
                     PlaneSlotKind::Secondary {
                         node,
                         is_peek: false,
                         is_pinned: self.is_pinned(addr0),
+                        slot_num: None,
                     }
                 } else {
-                    PlaneSlotKind::Focused(None)
+                    PlaneSlotKind::Focused(None, None)
                 };
                 plane_slots.push((kind0, rect0, card_alpha));
             } else {
@@ -1080,6 +1091,7 @@ impl Render for FoveaApp {
                             node: p_node,
                             is_peek: true,
                             is_pinned: false,
+                            slot_num: None,
                         },
                         lerp_rect(start_peek, dst, self.peek_t),
                         card_alpha * self.peek_t,
@@ -1097,12 +1109,13 @@ impl Render for FoveaApp {
                     }
                     if let Some(node) = self.nodes.iter().find(|n| &n.address == addr).cloned() {
                         let kind = if is_f {
-                            PlaneSlotKind::Focused(Some(node))
+                            PlaneSlotKind::Focused(Some(node), Some(idx + 1))
                         } else {
                             PlaneSlotKind::Secondary {
                                 node,
                                 is_peek: false,
                                 is_pinned: self.is_pinned(addr),
+                                slot_num: Some(idx + 1),
                             }
                         };
                         plane_slots.push((kind, r, card_alpha));
@@ -1121,7 +1134,7 @@ impl Render for FoveaApp {
                     continue;
                 }
                 match kind {
-                    PlaneSlotKind::Focused(f_opt) => {
+                    PlaneSlotKind::Focused(f_opt, slot_num) => {
                         let is_multi_pane = base_plane_addrs.len() > 1;
                         let mut card = div()
                             .absolute()
@@ -1166,6 +1179,7 @@ impl Render for FoveaApp {
                                     allow_vt_resize,
                                     zen_fullscreen,
                                     is_multi_pane,
+                                    slot_num,
                                     cx,
                                 ),
                                 None => self.render_empty_card(cx),
@@ -1216,6 +1230,7 @@ impl Render for FoveaApp {
                         node,
                         is_peek,
                         is_pinned,
+                        slot_num,
                     } => {
                         let border_col: Hsla = if is_peek {
                             rgb(0x61afef).into()
@@ -1258,6 +1273,7 @@ impl Render for FoveaApp {
                                     is_peek,
                                     is_pinned,
                                     compact_font,
+                                    slot_num,
                                     cx,
                                 )),
                         );
@@ -1532,17 +1548,25 @@ impl Render for FoveaApp {
         }
 
         // Layer 2D: Bottom Bezel Keybindings Bar
-        let bezel_items = [
+        let is_pinned_multi = base_plane_addrs.len() > 1;
+        let mut bezel_items: Vec<(&'static str, &'static str)> = vec![
             ("Alt+G", "Go"),
             ("Alt+N/P", "Ring"),
             ("Alt+I", "Pin"),
-            ("Alt+1-6", "Related"),
+        ];
+        if is_pinned_multi {
+            bezel_items.push(("Alt+1-4", "Pinned"));
+            bezel_items.push(("Alt+[ ]", "Cycle Pin"));
+        } else {
+            bezel_items.push(("Alt+1-6", "Related"));
+        }
+        bezel_items.extend_from_slice(&[
             ("Alt+D", "Dock"),
             ("Alt+F", "Fullscreen"),
             ("Alt+T", "TRM"),
             ("Alt+B", "Tab"),
             ("Alt+,", "Settings"),
-        ];
+        ]);
         let mut bezel = div()
             .absolute()
             .left_0()
@@ -1605,14 +1629,11 @@ impl FoveaApp {
     fn render_settings_panel(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let ui_px = self.ui_font_px;
         let sm_px = (ui_px - 1.5).max(11.0);
-        let fallback_fonts = vec![
-            "JetBrains Mono".to_string(),
-            "Ubuntu Sans Mono".to_string(),
-            "Noto Sans Mono".to_string(),
-            "DejaVu Sans Mono".to_string(),
-        ];
         let font_choices = if self.available_mono_fonts.is_empty() {
-            fallback_fonts
+            crate::fonts::CURATED_MONO_FONTS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>()
         } else {
             self.available_mono_fonts.clone()
         };

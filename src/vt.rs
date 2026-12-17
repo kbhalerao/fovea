@@ -40,6 +40,31 @@ pub(crate) fn fit_vt_cell_layout(
     (font_size, cell_w, cell_h, base_font)
 }
 
+pub(crate) fn vt_start_row(
+    bounds: Bounds<Pixels>,
+    frame: &VtFrame,
+    cell_h: f32,
+    bottom_anchor: bool,
+) -> usize {
+    if !bottom_anchor {
+        return 0;
+    }
+    let origin_y = f32::from(bounds.origin.y) + 8.0;
+    let max_bottom = f32::from(bounds.bottom());
+    let visible_rows = ((max_bottom - origin_y) / cell_h.max(1.0))
+        .floor()
+        .max(1.0) as usize;
+    let last_nonempty = frame
+        .lines
+        .iter()
+        .rposition(|row| row.plain_cells.iter().any(|c| !c.trim().is_empty()))
+        .unwrap_or(0);
+    let last_active = last_nonempty
+        .max(frame.cursor.0 as usize)
+        .min(frame.lines.len().saturating_sub(1));
+    (last_active + 1).saturating_sub(visible_rows)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_vt_frame(
     bounds: Bounds<Pixels>,
@@ -82,22 +107,7 @@ pub(crate) fn paint_vt_frame(
         return;
     };
 
-    let start_row = if bottom_anchor {
-        let visible_rows = ((max_bottom - origin_y) / cell_h.max(1.0))
-            .floor()
-            .max(1.0) as usize;
-        let last_nonempty = frame
-            .lines
-            .iter()
-            .rposition(|row| row.plain_cells.iter().any(|c| !c.trim().is_empty()))
-            .unwrap_or(0);
-        let last_active = last_nonempty
-            .max(frame.cursor.0 as usize)
-            .min(frame.lines.len().saturating_sub(1));
-        (last_active + 1).saturating_sub(visible_rows)
-    } else {
-        0
-    };
+    let start_row = vt_start_row(bounds, frame, cell_h, bottom_anchor);
 
     let sel_bg = Hsla::from(rgb(0x3e4451)).alpha(0.78);
     for (r_idx, vt_row) in frame.lines.iter().enumerate().skip(start_row) {

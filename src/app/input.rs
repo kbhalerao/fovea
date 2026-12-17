@@ -1,6 +1,13 @@
-use std::{collections::HashSet, process::Command, time::Instant};
+use std::{
+    collections::HashSet,
+    process::Command,
+    time::{Duration, Instant},
+};
 
-use gpui::{ClipboardItem, Context, KeyDownEvent, KeyUpEvent, Pixels, Point, SharedString, Window};
+use gpui::{
+    ClipboardItem, Context, KeyDownEvent, KeyUpEvent, MouseDownEvent, MouseMoveEvent, Pixels,
+    Point, SharedString, Window,
+};
 
 use crate::{
     actions::*,
@@ -98,22 +105,56 @@ impl FoveaApp {
         .detach();
     }
 
-    pub(crate) fn pixel_to_cell(&self, pos: Point<Pixels>) -> Option<(usize, usize)> {
-        let bounds = self.term_bounds.lock().ok().and_then(|g| *g)?;
-        let frame = self.vt_frame.as_ref()?;
+    pub(crate) fn vt_frame_for(&self, addr: &str) -> Option<&crate::vt::VtFrame> {
+        self.vt_frame
+            .as_ref()
+            .filter(|f| f.addr == addr)
+            .or_else(|| self.vt_frames.get(addr))
+    }
+
+    pub(crate) fn pixel_to_cell_for(&self, addr: &str, pos: Point<Pixels>) -> Option<(usize, usize)> {
+        let (bounds, cell_w, cell_h, start_row) = self
+            .pane_vt_layouts
+            .lock()
+            .ok()
+            .and_then(|g| g.get(addr).copied())
+            .or_else(|| {
+                (self.focused_addr.as_deref() == Some(addr))
+                    .then(|| {
+                        self.term_bounds
+                            .lock()
+                            .ok()
+                            .and_then(|g| *g)
+                            .map(|b| (b, self.term_cell_w, self.term_cell_h, 0))
+                    })
+                    .flatten()
+            })?;
+        let frame = self.vt_frame_for(addr)?;
         if frame.lines.is_empty() {
             return None;
         }
         let rel_x = (f32::from(pos.x - bounds.origin.x) - 10.0).max(0.0);
         let rel_y = (f32::from(pos.y - bounds.origin.y) - 8.0).max(0.0);
-        let row = (rel_y / self.term_cell_h.max(12.0))
-            .floor()
-            .clamp(0.0, (frame.lines.len().saturating_sub(1)) as f32) as usize;
+        let vis_row = (rel_y / cell_h.max(12.0)).floor() as usize;
+        let row = (start_row + vis_row).min(frame.lines.len().saturating_sub(1));
         let max_col = frame.lines[row].plain_cells.len().saturating_sub(1);
-        let col = (rel_x / self.term_cell_w.max(6.0))
+        let col = (rel_x / cell_w.max(6.0))
             .floor()
             .clamp(0.0, max_col as f32) as usize;
         Some((row, col))
+    }
+
+    pub(crate) fn clear_selection(&mut self) {
+        self.selection_addr = None;
+        self.selection_anchor = None;
+        self.selection_head = None;
+        self.selecting_mouse = false;
+    }
+
+    pub(crate) fn selection_for(&self, addr: &str) -> Option<((usize, usize), (usize, usize))> {
+        (self.selection_addr.as_deref() == Some(addr))
+            .then(|| self.normalized_selection())
+            .flatten()
     }
 
     pub(crate) fn normalized_selection(&self) -> Option<((usize, usize), (usize, usize))> {
@@ -131,7 +172,11 @@ impl FoveaApp {
 
     pub(crate) fn selected_vt_text(&self) -> Option<String> {
         let (start, end) = self.normalized_selection()?;
-        let frame = self.vt_frame.as_ref()?;
+        let addr = self
+            .selection_addr
+            .as_deref()
+            .or(self.focused_addr.as_deref())?;
+        let frame = self.vt_frame_for(addr)?;
         let mut out_lines = Vec::new();
         for r in start.0..=end.0.min(frame.lines.len().saturating_sub(1)) {
             let cells = &frame.lines[r].plain_cells;
@@ -174,37 +219,173 @@ impl FoveaApp {
         true
     }
 
-    pub(crate) fn select_word_at(&mut self, row: usize, col: usize) {
-        let Some(frame) = self.vt_frame.as_ref() else {
+    pub(crate) fn deliver_paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let (_, bracketed_paste, _, _) = self.live_terminal.modes();
+        let payload = if bracketed_paste {
+            format!("\x1b[200~{text}\x1b[201~").into_bytes()
+        } else {
+            text.as_bytes().to_vec()
+        };
+        self.send_pty_bytes(&payload, cx);
+    }
+
+    pub(crate) fn paste_clipboard_into(
+        &mut self,
+        target_addr: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = cx.read_from_clipboard() else {
             return;
         };
-        let Some(vt_row) = frame.lines.get(row) else {
+        let Some(text) = item.text() else {
             return;
         };
-        if vt_row.plain_cells.is_empty() {
-            return;
+        if let Some(addr) = target_addr
+            && self.focused_addr.as_deref() != Some(addr.as_str())
+        {
+            self.focus_session(addr, cx);
         }
-        let idx = col.min(vt_row.plain_cells.len() - 1);
-        let is_word = |s: &str| {
-            s.chars()
-                .next()
-                .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '@'))
+        let Some(cur) = self.focused_addr.clone() else {
+            return;
         };
-        if !is_word(&vt_row.plain_cells[idx]) {
-            self.selection_anchor = Some((row, idx));
-            self.selection_head = Some((row, idx));
+        if self.live_terminal.is_attached(&cur) {
+            self.pending_paste = None;
+            self.deliver_paste_text(&text, cx);
+        } else {
+            self.pending_paste = Some((cur, text));
+            self.send_feedback = Some(("Pasting on PTY attach…".into(), Instant::now()));
+            self.sync_live_screen_target();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn select_word_at(&mut self, addr: &str, row: usize, col: usize) {
+        let range = {
+            let Some(frame) = self.vt_frame_for(addr) else {
+                return;
+            };
+            let Some(vt_row) = frame.lines.get(row) else {
+                return;
+            };
+            if vt_row.plain_cells.is_empty() {
+                return;
+            }
+            let idx = col.min(vt_row.plain_cells.len() - 1);
+            let is_word = |s: &str| {
+                s.chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '@'))
+            };
+            if !is_word(&vt_row.plain_cells[idx]) {
+                (idx, idx)
+            } else {
+                let mut start = idx;
+                while start > 0 && is_word(&vt_row.plain_cells[start - 1]) {
+                    start -= 1;
+                }
+                let mut end = idx;
+                while end + 1 < vt_row.plain_cells.len() && is_word(&vt_row.plain_cells[end + 1]) {
+                    end += 1;
+                }
+                (start, end)
+            }
+        };
+        self.selection_addr = Some(addr.to_string());
+        self.selection_anchor = Some((row, range.0));
+        self.selection_head = Some((row, range.1));
+    }
+
+    pub(crate) fn handle_vt_mouse_down(
+        &mut self,
+        addr: &str,
+        ev: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((r, c)) = self.pixel_to_cell_for(addr, ev.position) else {
+            return;
+        };
+        let now = Instant::now();
+        let clicks = match self.last_click {
+            Some((prev_t, pr, pc, count))
+                if now.duration_since(prev_t) < Duration::from_millis(380)
+                    && pr == r
+                    && pc == c =>
+            {
+                (count % 3) + 1
+            }
+            _ => 1,
+        };
+        self.last_click = Some((now, r, c, clicks));
+        self.selection_addr = Some(addr.to_string());
+        if clicks == 2 {
+            self.select_word_at(addr, r, c);
+            self.selecting_mouse = false;
+        } else if clicks == 3 {
+            if let Some(frame) = self.vt_frame_for(addr)
+                && let Some(row_data) = frame.lines.get(r)
+            {
+                let end_c = row_data.plain_cells.len().saturating_sub(1);
+                self.selection_anchor = Some((r, 0));
+                self.selection_head = Some((r, end_c));
+            }
+            self.selecting_mouse = false;
+        } else {
+            self.selection_anchor = Some((r, c));
+            self.selection_head = Some((r, c));
+            self.selecting_mouse = true;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_vt_mouse_move(
+        &mut self,
+        addr: &str,
+        ev: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.selecting_mouse || self.selection_addr.as_deref() != Some(addr) {
             return;
         }
-        let mut start = idx;
-        while start > 0 && is_word(&vt_row.plain_cells[start - 1]) {
-            start -= 1;
+        cx.stop_propagation();
+        if let Some((r, c)) = self.pixel_to_cell_for(addr, ev.position)
+            && self.selection_head != Some((r, c))
+        {
+            self.selection_head = Some((r, c));
+            cx.notify();
         }
-        let mut end = idx;
-        while end + 1 < vt_row.plain_cells.len() && is_word(&vt_row.plain_cells[end + 1]) {
-            end += 1;
+    }
+
+    pub(crate) fn handle_vt_mouse_up(
+        &mut self,
+        addr: &str,
+        focus_if_empty_click: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selecting_mouse {
+            self.selecting_mouse = false;
+            if self.selection_anchor == self.selection_head {
+                self.clear_selection();
+                if focus_if_empty_click && self.focused_addr.as_deref() != Some(addr) {
+                    self.focus_session(addr.to_string(), cx);
+                    return;
+                }
+            }
+            cx.notify();
         }
-        self.selection_anchor = Some((row, start));
-        self.selection_head = Some((row, end));
+    }
+
+    pub(crate) fn handle_vt_right_click(
+        &mut self,
+        paste_target: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_vt_text().is_some() {
+            if self.copy_selection(cx) {
+                self.clear_selection();
+            }
+        } else {
+            self.paste_clipboard_into(paste_target, cx);
+        }
     }
 
     pub(crate) fn refresh_project_slash_cmds_for(&mut self, addr: &str) {
@@ -458,8 +639,7 @@ impl FoveaApp {
     }
 
     pub(crate) fn send_pty_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
-        self.selection_anchor = None;
-        self.selection_head = None;
+        self.clear_selection();
         self.live_terminal.reset_scrollback();
         if !self.live_terminal.send_bytes(bytes) {
             self.send_feedback = Some(("Connecting live PTY…".into(), Instant::now()));
@@ -715,29 +895,18 @@ impl FoveaApp {
             return;
         }
 
-        if mods.control && key == "c" {
-            if mods.shift || self.selected_vt_text().is_some() {
+        if (mods.control && key.eq_ignore_ascii_case("c")) || (mods.control && key == "insert") {
+            if mods.shift || key == "insert" || self.selected_vt_text().is_some() {
                 if self.copy_selection(cx) {
-                    self.selection_anchor = None;
-                    self.selection_head = None;
+                    self.clear_selection();
                 }
                 cx.stop_propagation();
                 return;
             }
         }
 
-        if mods.control && key == "v" {
-            if let Some(item) = cx.read_from_clipboard()
-                && let Some(text) = item.text()
-            {
-                let (_, bracketed_paste, _, _) = self.live_terminal.modes();
-                let payload = if bracketed_paste {
-                    format!("\x1b[200~{text}\x1b[201~").into_bytes()
-                } else {
-                    text.into_bytes()
-                };
-                self.send_pty_bytes(&payload, cx);
-            }
+        if (mods.control && key.eq_ignore_ascii_case("v")) || (mods.shift && key == "insert") {
+            self.paste_clipboard_into(None, cx);
             cx.stop_propagation();
             return;
         }

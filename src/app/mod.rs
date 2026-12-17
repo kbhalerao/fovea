@@ -40,6 +40,7 @@ pub(crate) struct FoveaApp {
     pub(super) peek_t: f32,
     pub(super) peek_vel: f32,
     pub(super) term_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    pub(super) pane_vt_layouts: Arc<Mutex<HashMap<String, (Bounds<Pixels>, f32, f32, usize)>>>,
     pub(super) term_cell_w: f32,
     pub(super) term_cell_h: f32,
     pub(super) mono_font_family: SharedString,
@@ -49,9 +50,11 @@ pub(crate) struct FoveaApp {
     pub(super) quick_find_open: bool,
     pub(super) quick_find_query: String,
     pub(super) quick_find_selected: usize,
+    pub(super) selection_addr: Option<String>,
     pub(super) selection_anchor: Option<(usize, usize)>,
     pub(super) selection_head: Option<(usize, usize)>,
     pub(super) selecting_mouse: bool,
+    pub(super) pending_paste: Option<(String, String)>,
     pub(super) last_click: Option<(Instant, usize, usize, u8)>,
     pub(super) hovered_addr: Option<String>,
     pub(super) viewport: Size<Pixels>,
@@ -140,7 +143,7 @@ impl FoveaApp {
             .as_ref()
             .and_then(|p| p.font_family.as_deref())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| crate::fonts::CURATED_MONO_FONTS.contains(s))
             .map(str::to_string);
 
         let mut app = Self {
@@ -158,12 +161,13 @@ impl FoveaApp {
             peek_t: 0.0,
             peek_vel: 0.0,
             term_bounds: Arc::new(Mutex::new(None)),
+            pane_vt_layouts: Arc::new(Mutex::new(HashMap::new())),
             term_cell_w: 11.4,
             term_cell_h: 25.0,
             mono_font_family: SharedString::from(
                 persisted_font
                     .clone()
-                    .unwrap_or_else(|| "Ubuntu Sans Mono".to_string()),
+                    .unwrap_or_else(|| "JetBrains Mono".to_string()),
             ),
             font_initialized: persisted_font.is_some(),
             available_mono_fonts: Vec::new(),
@@ -171,9 +175,11 @@ impl FoveaApp {
             quick_find_open: false,
             quick_find_query: String::new(),
             quick_find_selected: 0,
+            selection_addr: None,
             selection_anchor: None,
             selection_head: None,
             selecting_mouse: false,
+            pending_paste: None,
             last_click: None,
             hovered_addr: None,
             viewport: initial_viewport,
@@ -328,6 +334,15 @@ impl FoveaApp {
                             }
                         }
                         app.vt_frames = frames_map;
+                        if let Some((target_addr, text)) = app.pending_paste.clone() {
+                            if app.focused_addr.as_deref() != Some(target_addr.as_str()) {
+                                app.pending_paste = None;
+                            } else if app.live_terminal.is_attached(&target_addr) {
+                                app.pending_paste = None;
+                                app.deliver_paste_text(&text, cx);
+                                changed_visible = true;
+                            }
+                        }
                         if changed_visible {
                             cx.notify();
                         }

@@ -19,6 +19,7 @@ fn main() {
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {
+            crate::fonts::register_bundled_fonts(cx);
             cx.bind_keys([
                 KeyBinding::new("alt-n", DismissAndNext, Some("Fovea")),
                 KeyBinding::new("alt-right", DismissAndNext, Some("Fovea")),
@@ -49,6 +50,8 @@ fn main() {
                 KeyBinding::new("alt-g", ToggleQuickFind, Some("Fovea")),
                 KeyBinding::new("alt-i", TogglePinFocused, Some("Fovea")),
                 KeyBinding::new("alt-shift-i", UnpinAll, Some("Fovea")),
+                KeyBinding::new("alt-[", PrevPinned, Some("Fovea")),
+                KeyBinding::new("alt-]", NextPinned, Some("Fovea")),
                 KeyBinding::new("alt-d", ToggleDock, Some("Fovea")),
                 KeyBinding::new("alt-,", ToggleSettings, Some("Fovea")),
             ]);

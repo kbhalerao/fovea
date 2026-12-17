@@ -135,6 +135,13 @@ impl FoveaApp {
     }
 
     pub(crate) fn select_related_satellite(&mut self, index: usize, cx: &mut Context<Self>) {
+        let base = self.base_plane_addrs();
+        if base.len() > 1 {
+            if let Some(addr) = base.get(index).cloned() {
+                self.focus_session(addr, cx);
+            }
+            return;
+        }
         let Some(focused) = self
             .focused_addr
             .as_deref()
@@ -148,6 +155,28 @@ impl FoveaApp {
             let addr = target.address.clone();
             self.focus_session(addr, cx);
         }
+    }
+
+    pub(crate) fn cycle_pinned(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let base = self.base_plane_addrs();
+        if base.len() < 2 {
+            return;
+        }
+        let cur_idx = self
+            .focused_addr
+            .as_deref()
+            .and_then(|f| base.iter().position(|a| a == f))
+            .unwrap_or(0);
+        let next_idx = (cur_idx as isize + delta).rem_euclid(base.len() as isize) as usize;
+        self.focus_session(base[next_idx].clone(), cx);
+    }
+
+    pub(crate) fn on_next_pinned(&mut self, _: &NextPinned, _w: &mut Window, cx: &mut Context<Self>) {
+        self.cycle_pinned(1, cx);
+    }
+
+    pub(crate) fn on_prev_pinned(&mut self, _: &PrevPinned, _w: &mut Window, cx: &mut Context<Self>) {
+        self.cycle_pinned(-1, cx);
     }
 
     pub(crate) fn on_select_related_1(&mut self, _: &SelectRelated1, _w: &mut Window, cx: &mut Context<Self>) {
@@ -660,9 +689,7 @@ impl FoveaApp {
         self.last_peek_addr = None;
         self.peek_t = 0.0;
         self.peek_vel = 0.0;
-        self.selection_anchor = None;
-        self.selection_head = None;
-        self.selecting_mouse = false;
+        self.clear_selection();
         self.slash_selected = 0;
         self.refresh_project_slash_cmds_for(&addr);
         if !addr.starts_with("tab:") {
