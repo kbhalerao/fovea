@@ -5,6 +5,15 @@ use serde::{Deserialize, Serialize};
 pub(crate) const DEFAULT_UI_FONT_PX: f32 = 15.0;
 pub(crate) const DEFAULT_TERM_FONT_PX: f32 = 19.0;
 pub(crate) const DEFAULT_FULLSCREEN_MAX_COLS: u16 = 120;
+pub(crate) const DEFAULT_BACKDROP_OPACITY: f32 = 0.72;
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BackgroundMode {
+    Minimal,
+    Transparent,
+    Image,
+}
 
 fn default_ui_font_px() -> f32 {
     DEFAULT_UI_FONT_PX
@@ -18,8 +27,12 @@ fn default_fullscreen_max_cols() -> u16 {
     DEFAULT_FULLSCREEN_MAX_COLS
 }
 
-fn default_show_terrain() -> bool {
-    true
+fn default_background_mode() -> BackgroundMode {
+    BackgroundMode::Image
+}
+
+fn default_backdrop_opacity() -> f32 {
+    DEFAULT_BACKDROP_OPACITY
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -34,8 +47,10 @@ pub(crate) struct FoveaPersistedState {
     pub(crate) term_font_px: f32,
     #[serde(default = "default_fullscreen_max_cols")]
     pub(crate) fullscreen_max_cols: u16,
-    #[serde(default = "default_show_terrain")]
-    pub(crate) show_terrain: bool,
+    #[serde(default = "default_background_mode")]
+    pub(crate) background_mode: BackgroundMode,
+    #[serde(default = "default_backdrop_opacity")]
+    pub(crate) backdrop_opacity: f32,
 }
 
 pub(crate) fn fovea_state_path() -> Option<PathBuf> {
@@ -101,7 +116,8 @@ mod tests {
             ui_font_px: 17.0,
             term_font_px: 21.0,
             fullscreen_max_cols: 140,
-            show_terrain: false,
+            background_mode: BackgroundMode::Transparent,
+            backdrop_opacity: 0.55,
         };
         let bytes = serde_json::to_vec(&orig).unwrap();
         let decoded: FoveaPersistedState = serde_json::from_slice(&bytes).unwrap();
@@ -110,7 +126,7 @@ mod tests {
 
     #[test]
     fn legacy_persisted_json_populates_new_defaults() {
-        let legacy_json = br#"{"panel_w":1100.0,"panel_h":700.0,"font_family":"Ubuntu Sans Mono"}"#;
+        let legacy_json = br#"{"panel_w":1100.0,"panel_h":700.0,"font_family":"Ubuntu Sans Mono","show_terrain":true}"#;
         let decoded: FoveaPersistedState = serde_json::from_slice(legacy_json).unwrap();
         assert_eq!(decoded.panel_w, 1100.0);
         assert_eq!(decoded.panel_h, 700.0);
@@ -118,7 +134,8 @@ mod tests {
         assert_eq!(decoded.ui_font_px, DEFAULT_UI_FONT_PX);
         assert_eq!(decoded.term_font_px, DEFAULT_TERM_FONT_PX);
         assert_eq!(decoded.fullscreen_max_cols, DEFAULT_FULLSCREEN_MAX_COLS);
-        assert!(decoded.show_terrain);
+        assert_eq!(decoded.background_mode, BackgroundMode::Image);
+        assert_eq!(decoded.backdrop_opacity, DEFAULT_BACKDROP_OPACITY);
     }
 
     #[test]
@@ -137,7 +154,8 @@ mod tests {
             ui_font_px: DEFAULT_UI_FONT_PX,
             term_font_px: DEFAULT_TERM_FONT_PX,
             fullscreen_max_cols: DEFAULT_FULLSCREEN_MAX_COLS,
-            show_terrain: true,
+            background_mode: BackgroundMode::Image,
+            backdrop_opacity: DEFAULT_BACKDROP_OPACITY,
         };
         std::fs::write(&legacy, serde_json::to_vec(&legacy_state).unwrap()).unwrap();
         assert_eq!(
@@ -152,7 +170,8 @@ mod tests {
             ui_font_px: 16.0,
             term_font_px: 20.0,
             fullscreen_max_cols: 120,
-            show_terrain: false,
+            background_mode: BackgroundMode::Minimal,
+            backdrop_opacity: 0.86,
         };
         std::fs::write(&primary, serde_json::to_vec(&primary_state).unwrap()).unwrap();
         assert_eq!(

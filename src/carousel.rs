@@ -153,14 +153,6 @@ impl Camera {
             self.horizon_y - (p.y - self.y) * scale,
         ))
     }
-
-    pub(crate) fn world_pos_on_cylinder(theta: f32, radius: f32, y_center: f32) -> Vec3 {
-        Vec3::new(
-            radius * theta.sin(),
-            y_center,
-            RING_CENTER_Z - radius * theta.cos(),
-        )
-    }
 }
 
 /// Returns `[TL, TR, BR, BL]` in 3D space for a rectangular window arranged on the

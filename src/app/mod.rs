@@ -19,8 +19,9 @@ use crate::{
     herdr::fetch_hc_ls,
     slash::{SlashCmd, load_global_slash_commands},
     state::{
-        DEFAULT_FULLSCREEN_MAX_COLS, DEFAULT_TERM_FONT_PX, DEFAULT_UI_FONT_PX,
-        FoveaPersistedState, load_persisted_state, save_persisted_state,
+        BackgroundMode, DEFAULT_BACKDROP_OPACITY, DEFAULT_FULLSCREEN_MAX_COLS,
+        DEFAULT_TERM_FONT_PX, DEFAULT_UI_FONT_PX, FoveaPersistedState, load_persisted_state,
+        save_persisted_state,
     },
     vt::{LiveTerminalHandle, VtFrame, start_live_terminal},
 };
@@ -93,7 +94,8 @@ pub(crate) struct FoveaApp {
     pub(super) ui_font_px: f32,
     pub(super) term_font_px: f32,
     pub(super) fullscreen_max_cols: u16,
-    pub(super) show_terrain: bool,
+    pub(super) background_mode: BackgroundMode,
+    pub(super) backdrop_opacity: f32,
     pub(super) settings_open: bool,
 }
 
@@ -134,10 +136,14 @@ impl FoveaApp {
             .as_ref()
             .map(|p| p.fullscreen_max_cols)
             .unwrap_or(DEFAULT_FULLSCREEN_MAX_COLS);
-        let show_terrain = persisted
+        let background_mode = persisted
             .as_ref()
-            .map(|p| p.show_terrain)
-            .unwrap_or(true);
+            .map(|p| p.background_mode)
+            .unwrap_or(BackgroundMode::Image);
+        let backdrop_opacity = persisted
+            .as_ref()
+            .map(|p| p.backdrop_opacity.clamp(0.20, 0.95))
+            .unwrap_or(DEFAULT_BACKDROP_OPACITY);
 
         let persisted_font = persisted
             .as_ref()
@@ -213,7 +219,8 @@ impl FoveaApp {
             ui_font_px,
             term_font_px,
             fullscreen_max_cols,
-            show_terrain,
+            background_mode,
+            backdrop_opacity,
             settings_open: false,
         };
         app.start_terminal_receiver(cx);
@@ -364,7 +371,8 @@ impl FoveaApp {
             ui_font_px: self.ui_font_px,
             term_font_px: self.term_font_px,
             fullscreen_max_cols: self.fullscreen_max_cols,
-            show_terrain: self.show_terrain,
+            background_mode: self.background_mode,
+            backdrop_opacity: self.backdrop_opacity,
         });
     }
 

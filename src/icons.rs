@@ -6,9 +6,33 @@ use crate::carousel::CarouselNode;
 
 static CLAUDE_SVG: &[u8] = include_bytes!("../assets/icons/claude.svg");
 static ANTIGRAVITY_SVG: &[u8] = include_bytes!("../assets/icons/antigravity.svg");
+static BACKDROP_JPG: &[u8] = include_bytes!("../assets/backdrop.jpg");
 
 static CLAUDE_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
 static ANTIGRAVITY_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
+static BACKDROP_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
+
+pub(crate) fn backdrop_image() -> Arc<Image> {
+    Arc::clone(BACKDROP_IMAGE.get_or_init(|| {
+        if let Some(home) = std::env::var_os("HOME") {
+            let dir = std::path::PathBuf::from(home).join(".config/fovea");
+            for (ext, fmt) in [
+                ("png", ImageFormat::Png),
+                ("jpg", ImageFormat::Jpeg),
+                ("jpeg", ImageFormat::Jpeg),
+                ("webp", ImageFormat::Webp),
+            ] {
+                let candidate = dir.join(format!("backdrop.{ext}"));
+                if let Ok(bytes) = std::fs::read(&candidate)
+                    && !bytes.is_empty()
+                {
+                    return Arc::new(Image::from_bytes(fmt, bytes));
+                }
+            }
+        }
+        Arc::new(Image::from_bytes(ImageFormat::Jpeg, BACKDROP_JPG.to_vec()))
+    }))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum AgentIcon {
@@ -130,5 +154,18 @@ mod tests {
             assert!(!a.bytes().is_empty());
             assert!(Arc::ptr_eq(&a, &b));
         }
+    }
+
+    #[test]
+    fn embedded_backdrop_is_valid_jpeg_and_cached() {
+        assert!(BACKDROP_JPG.len() > 10_000, "backdrop image appears truncated");
+        assert!(
+            BACKDROP_JPG.starts_with(&[0xFF, 0xD8, 0xFF]),
+            "expected JPEG SOI marker"
+        );
+        let a = backdrop_image();
+        let b = backdrop_image();
+        assert!(!a.bytes().is_empty());
+        assert!(Arc::ptr_eq(&a, &b));
     }
 }

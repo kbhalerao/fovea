@@ -51,7 +51,7 @@ pub(crate) fn vt_start_row(
     }
     let origin_y = f32::from(bounds.origin.y) + 8.0;
     let max_bottom = f32::from(bounds.bottom());
-    let visible_rows = ((max_bottom - origin_y) / cell_h.max(1.0))
+    let visible_rows = (((max_bottom - origin_y - 6.0).max(cell_h)) / cell_h.max(1.0))
         .floor()
         .max(1.0) as usize;
     let last_nonempty = frame

@@ -519,6 +519,7 @@ impl FoveaApp {
         let n_ring = ring_others.len().max(1);
         let step = (std::f32::consts::TAU - 2.0 * front_gap) / (n_ring as f32);
 
+        const UNIFORM_RING_RADIUS: f32 = 570.0;
         for (k, &idx) in ring_others.iter().enumerate() {
             let node = &mut self.nodes[idx];
             let th = wrap_angle(-front_gap - (k as f32 + 0.5) * step);
@@ -528,23 +529,11 @@ impl FoveaApp {
 
             let frontness = 0.5 + 0.5 * th.cos();
             let backness = (1.0 - th.cos()) * 0.5;
-            let hash_nib = (node
-                .address
-                .bytes()
-                .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32))
-                % 17) as f32
-                - 8.0;
-            let base_elev = 115.0 + backness * 210.0 + hash_nib;
-            let (base_r, base_opacity) = if !is_right {
+            let base_elev = 115.0 + backness * 215.0;
+            let base_r = UNIFORM_RING_RADIUS;
+            let base_opacity = if !is_right {
                 let clears_tau = node.rank.urgency >= tau;
-                let r = if clears_tau {
-                    500.0
-                } else if node.is_chrome() {
-                    600.0
-                } else {
-                    565.0
-                };
-                let op = if clears_tau {
+                if clears_tau {
                     (0.55 + 0.34 * frontness).min(0.88)
                 } else if node.is_chrome() {
                     0.15 + 0.18 * frontness
@@ -555,17 +544,14 @@ impl FoveaApp {
                         }
                         EffectiveStatus::Done => 0.12 + 0.14 * frontness,
                     }
-                };
-                (r, op)
+                }
             } else {
                 let is_working = node.effective_status() == EffectiveStatus::Working;
-                let r = if is_working { 575.0 } else { 610.0 };
-                let op = if is_working {
+                if is_working {
                     0.18 + 0.16 * frontness
                 } else {
                     0.11 + 0.14 * frontness
-                };
-                (r, op)
+                }
             };
 
             node.target_theta = th;
@@ -1065,17 +1051,90 @@ impl FoveaApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(addr) = self.focused_addr.clone()
-            && let Some(tab) = self
-                .nodes
-                .iter()
-                .find(|n| n.address == addr)
-                .and_then(|n| match &n.origin {
-                    NodeOrigin::Chrome(t) => Some(t.clone()),
-                    NodeOrigin::Herdr => None,
+        if let Some(addr) = self.focused_addr.clone() {
+            self.close_session_by_addr(addr, cx);
+        }
+    }
+
+    pub(crate) fn close_session_by_addr(&mut self, addr: String, cx: &mut Context<Self>) {
+        let origin = self
+            .nodes
+            .iter()
+            .find(|n| n.address == addr)
+            .map(|n| n.origin.clone());
+        let Some(origin) = origin else {
+            return;
+        };
+        match origin {
+            NodeOrigin::Chrome(tab) => {
+                self.pinned_addrs.retain(|a| a != &addr);
+                self.close_chrome_tab(&tab, cx);
+            }
+            NodeOrigin::Herdr => {
+                self.nodes.retain(|n| n.address != addr);
+                self.ring_order.retain(|a| a != &addr);
+                self.pinned_addrs.retain(|a| a != &addr);
+                self.vt_frames.remove(&addr);
+                if self.dock_hover_addr.as_deref() == Some(addr.as_str()) {
+                    self.dock_hover_addr = None;
+                }
+                if self.hovered_addr.as_deref() == Some(addr.as_str()) {
+                    self.hovered_addr = None;
+                }
+                if self.last_peek_addr.as_deref() == Some(addr.as_str()) {
+                    self.last_peek_addr = None;
+                }
+                if self.focused_addr.as_deref() == Some(addr.as_str()) {
+                    self.focused_addr = None;
+                    self.vt_frame = None;
+                    if let Some(next_addr) = self
+                        .pinned_addrs
+                        .first()
+                        .cloned()
+                        .or_else(|| self.next_incoming_address())
+                    {
+                        self.focus_session(next_addr, cx);
+                    } else {
+                        self.sync_live_screen_target();
+                    }
+                }
+                self.send_feedback = Some((format!("Closed {addr}").into(), Instant::now()));
+                self.recompute_carousel_targets();
+                cx.notify();
+
+                let kill_addr = addr;
+                cx.spawn(async move |this, cx| {
+                    let status = cx
+                        .background_executor()
+                        .spawn(async move {
+                            std::process::Command::new("hc")
+                                .arg("kill")
+                                .arg(&kill_addr)
+                                .status()
+                        })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        match status {
+                            Ok(st) if st.success() => {}
+                            Ok(st) => {
+                                app.send_feedback = Some((
+                                    format!("`hc kill` exited with {st}").into(),
+                                    Instant::now(),
+                                ));
+                            }
+                            Err(err) => {
+                                app.send_feedback = Some((
+                                    format!("`hc kill` failed: {err}").into(),
+                                    Instant::now(),
+                                ));
+                            }
+                        }
+                        app.refresh_now(cx);
+                        cx.notify();
+                    });
                 })
-        {
-            self.close_chrome_tab(&tab, cx);
+                .detach();
+            }
         }
     }
 
@@ -1244,6 +1303,7 @@ impl FoveaApp {
         let addr = format!("tab:{}", tab.id);
         self.nodes.retain(|n| n.address != addr);
         self.ring_order.retain(|a| a != &addr);
+        self.pinned_addrs.retain(|a| a != &addr);
         if self.focused_addr.as_deref() == Some(addr.as_str()) {
             self.focused_addr = None;
             if let Some(next_addr) = self.next_incoming_address() {

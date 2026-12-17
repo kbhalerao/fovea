@@ -388,6 +388,14 @@ impl FoveaApp {
         }
     }
 
+    pub(crate) fn claim_terminal_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        if self.settings_open {
+            self.settings_open = false;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn refresh_project_slash_cmds_for(&mut self, addr: &str) {
         let Some(cwd) = self
             .nodes

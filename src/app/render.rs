@@ -2,17 +2,19 @@ use std::time::Instant;
 
 use gpui::{
     Bounds, Context, CursorStyle, FontWeight, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PathBuilder, Pixels, Point, Render, SharedString, Window, canvas, div,
-    linear_color_stop, linear_gradient, point, prelude::*, quad, px, rgb, size,
+    MouseUpEvent, ObjectFit, PathBuilder, Pixels, Point, Render, SharedString, Window,
+    WindowBackgroundAppearance, canvas, div, img, linear_color_stop, linear_gradient, point,
+    prelude::*, quad, px, rgb, size,
 };
 
 use crate::{
     carousel::{
-        Camera, CarouselNode, EffectiveStatus, FocusMode, NodeOrigin, ResizeEdge, Vec3,
-        bilerp_quad, compute_equal_plane_rects, golden_rect_fit, lerp_f32, lerp_pt, lerp_rect,
+        Camera, CarouselNode, EffectiveStatus, FocusMode, NodeOrigin, ResizeEdge, bilerp_quad,
+        compute_equal_plane_rects, golden_rect_fit, lerp_f32, lerp_pt, lerp_rect,
     },
     chrome_bridge::{ChromeTab, match_related_tabs, truncate_chars},
-    icons::render_node_badge,
+    icons::{backdrop_image, render_node_badge},
+    state::BackgroundMode,
     vt::{fit_vt_cell_layout, paint_vt_frame},
     widgets::{cockpit_btn, corner_grip, resize_strip},
 };
@@ -26,6 +28,9 @@ impl Render for FoveaApp {
         self.last_frame = now;
         self.elapsed += dt;
         let _ = window.refresh_interval(cx);
+        if window.is_window_active() && !self.focus_handle.is_focused(window) {
+            window.focus(&self.focus_handle, cx);
+        }
 
         let vp = window.viewport_size();
         if (f32::from(vp.width) - f32::from(self.viewport.width)).abs() > 1.0
@@ -139,22 +144,12 @@ impl Render for FoveaApp {
             })
         });
 
-        // Precompute landscape Gaussian hill peaks under active/waiting nodes
-        let peaks: Vec<(Vec3, f32, bool)> = draw_nodes
-            .iter()
-            .filter(|n| !n.is_chrome() && n.effective_status() != EffectiveStatus::Done)
-            .map(|n| {
-                let p = Camera::world_pos_on_cylinder(n.theta, n.radius, 0.0);
-                let is_wait = n.effective_status() == EffectiveStatus::Waiting;
-                (p, if is_wait { 85.0 } else { 36.0 }, is_wait)
-            })
-            .collect();
-
         let hovered_addr_copy = self.hovered_addr.clone();
         let skip_3d_copy = skip_3d_addrs.clone();
         let canvas_nodes = draw_nodes.clone();
 
-        let show_terrain = self.show_terrain;
+        let background_mode = self.background_mode;
+        let backdrop_opacity = self.backdrop_opacity;
         let ui_px = self.ui_font_px;
         let sm_px = (ui_px - 1.5).max(11.0);
         let bezel_h = (ui_px + 20.0).max(34.0);
@@ -229,7 +224,11 @@ impl Render for FoveaApp {
             .on_action(cx.listener(Self::on_select_related_6))
             .relative()
             .size_full()
-            .bg(rgb(0x070a10))
+            .bg(if background_mode == BackgroundMode::Transparent {
+                Hsla::from(rgb(0x070a10)).alpha(backdrop_opacity)
+            } else {
+                rgb(0x070a10).into()
+            })
             .text_color(rgb(0xcdd6f4))
             .overflow_hidden()
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
@@ -298,13 +297,34 @@ impl Render for FoveaApp {
             )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    this.claim_terminal_focus(window, cx);
                     if let Some(addr) = this.hit_test(ev.position) {
                         this.focus_session(addr, cx);
                     }
                 }),
             )
-            // Layer 1: Atmospheric sky, 3D topographic contour floor, cylindrical rails, angled planes
+            // Layer 0: High-resolution studio backdrop (or custom ~/.config/fovea/backdrop.{png,jpg,webp})
+            .when(background_mode == BackgroundMode::Image && curtain_t < 0.98, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .overflow_hidden()
+                        .child(
+                            img(backdrop_image())
+                                .size_full()
+                                .object_fit(ObjectFit::Cover),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .bg(Hsla::from(rgb(0x070a10)).alpha(backdrop_opacity)),
+                        ),
+                )
+            })
+            // Layer 1: Minimal gradient (when Minimal) and angled cylinder planes
             .child(
                 canvas(
                     move |_, _, _| {},
@@ -312,93 +332,23 @@ impl Render for FoveaApp {
                         if curtain_t >= 0.98 {
                             return;
                         }
-                        // Sky-to-horizon gradient backdrop
-                        window.paint_quad(quad(
-                            Bounds::new(point(px(0.0), px(0.0)), size(px(w), px(cam.horizon_y + 40.0))),
-                            px(0.0),
-                            linear_gradient(
-                                180.0,
-                                linear_color_stop(rgb(0x070a10), 0.0),
-                                linear_color_stop(rgb(0x111827), 1.0),
-                            ),
-                            px(0.0),
-                            gpui::transparent_black(),
-                            Default::default(),
-                        ));
-
-                        // Fade shaded terrain surface smoothly out during Overview zoom
-                        let landscape_alpha = 1.0 - overview_t * 0.85;
-                        if show_terrain && landscape_alpha > 0.04 {
-                            // 12 layered shaded dark undulating terrain ribbons (back-to-front)
-                            for row in 0..12 {
-                                let t = row as f32 / 11.0;
-                                // Back-to-front so nearer ribbons naturally occlude farther troughs
-                                let z = 1460.0 - t * 1200.0;
-                                let mut crest_pts: Vec<Point<Pixels>> = Vec::with_capacity(46);
-                                let mut crest = PathBuilder::stroke(px(1.0));
-                                let mut any_wait_near = false;
-                                let mut started = false;
-
-                                for step in 0..=44 {
-                                    let u = step as f32 / 44.0;
-                                    let x = (u - 0.5) * 3100.0;
-                                    let mut y = ((x * 0.0028 + (1.0 - t) * 2.4).sin()) * 11.0
-                                        + ((x * 0.0014 - t * 1.6).cos()) * 7.0;
-
-                                    for (pk, amp, is_wait) in &peaks {
-                                        let d2 = (x - pk.x).powi(2) + (z - pk.z).powi(2);
-                                        let contrib = amp * (-d2 / (220.0 * 220.0)).exp();
-                                        y += contrib;
-                                        if *is_wait && contrib > 14.0 {
-                                            any_wait_near = true;
-                                        }
-                                    }
-
-                                    if let Some(pt) = cam.project(Vec3::new(x, y, z)) {
-                                        let p = point(px(pt.x), px(pt.y));
-                                        crest_pts.push(p);
-                                        if !started {
-                                            crest.move_to(p);
-                                            started = true;
-                                        } else {
-                                            crest.line_to(p);
-                                        }
-                                    }
-                                }
-
-                                if crest_pts.len() >= 2 {
-                                    let mut poly_pts = crest_pts;
-                                    poly_pts.push(point(px(w + 40.0), px(h + 40.0)));
-                                    poly_pts.push(point(px(-40.0), px(h + 40.0)));
-                                    let mut shade = PathBuilder::fill();
-                                    shade.add_polygon(&poly_pts, true);
-                                    if let Ok(path) = shade.build() {
-                                        let shade_col: Hsla = if any_wait_near {
-                                            rgb(0x16141a).into()
-                                        } else {
-                                            // Farther ribbons slightly lighter blue-slate, deepening near viewer
-                                            let r = lerp_f32(15.0, 7.0, t) as u32;
-                                            let g = lerp_f32(23.0, 10.0, t) as u32;
-                                            let b = lerp_f32(38.0, 17.0, t) as u32;
-                                            rgb((r << 16) | (g << 8) | b).into()
-                                        };
-                                        window.paint_path(
-                                            path,
-                                            shade_col.alpha((0.92 * landscape_alpha).clamp(0.0, 0.96)),
-                                        );
-                                    }
-                                    if started && let Ok(path) = crest.build() {
-                                        let edge_col: Hsla = if any_wait_near {
-                                            rgb(0xfab387).into()
-                                        } else {
-                                            rgb(0x475c82).into()
-                                        };
-                                        let crest_alpha =
-                                            (0.09 + 0.06 * (1.0 - t)) * landscape_alpha;
-                                        window.paint_path(path, edge_col.alpha(crest_alpha));
-                                    }
-                                }
-                            }
+                        if background_mode == BackgroundMode::Minimal {
+                            // Clean gradient backdrop (skipped for Transparent and Image modes)
+                            window.paint_quad(quad(
+                                Bounds::new(
+                                    point(px(0.0), px(0.0)),
+                                    size(px(w), px(cam.horizon_y + 40.0)),
+                                ),
+                                px(0.0),
+                                linear_gradient(
+                                    180.0,
+                                    linear_color_stop(rgb(0x070a10), 0.0),
+                                    linear_color_stop(rgb(0x111827), 1.0),
+                                ),
+                                px(0.0),
+                                gpui::transparent_black(),
+                                Default::default(),
+                            ));
                         }
 
                         // Depth-sorted angled window planes
@@ -1156,7 +1106,13 @@ impl Render for FoveaApp {
                             .overflow_hidden()
                             .flex()
                             .flex_col()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.claim_terminal_focus(window, cx);
+                                }),
+                            )
                             .on_mouse_move(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 if !this.dock_pointer_inside
@@ -1174,7 +1130,6 @@ impl Render for FoveaApp {
                                     node,
                                     children_of_focused.clone(),
                                     focused_tabs.clone(),
-                                    chrome_connected,
                                     curtain_t,
                                     allow_vt_resize,
                                     zen_fullscreen,
@@ -1255,7 +1210,13 @@ impl Render for FoveaApp {
                                 .overflow_hidden()
                                 .flex()
                                 .flex_col()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.claim_terminal_focus(window, cx);
+                                    }),
+                                )
                                 .on_mouse_move(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     if !this.dock_pointer_inside
@@ -1565,6 +1526,7 @@ impl Render for FoveaApp {
             ("Alt+F", "Fullscreen"),
             ("Alt+T", "TRM"),
             ("Alt+B", "Tab"),
+            ("Alt+Shift+X", "Close"),
             ("Alt+,", "Settings"),
         ]);
         let mut bezel = div()
@@ -1838,28 +1800,90 @@ impl FoveaApp {
                             .text_size(px(sm_px))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(0x89b4fa))
-                            .child("Spatial Backdrop & Chrome Bridge"),
+                            .child("Background"),
+                    )
+                    .child({
+                        let mut r = div().flex().flex_wrap().gap_1p5();
+                        for (id, mode, lbl) in [
+                            ("set-bg-minimal", BackgroundMode::Minimal, "Minimal Dark"),
+                            ("set-bg-transparent", BackgroundMode::Transparent, "Transparent"),
+                            ("set-bg-image", BackgroundMode::Image, "High-Res Image"),
+                        ] {
+                            r = r.child(cockpit_btn(
+                                id,
+                                lbl,
+                                self.background_mode == mode,
+                                sm_px,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.background_mode = mode;
+                                    window.set_background_appearance(
+                                        if mode == BackgroundMode::Transparent {
+                                            WindowBackgroundAppearance::Transparent
+                                        } else {
+                                            WindowBackgroundAppearance::Opaque
+                                        },
+                                    );
+                                    this.persist_state();
+                                    cx.notify();
+                                }),
+                            ));
+                        }
+                        r
+                    })
+                    .when(self.background_mode != BackgroundMode::Minimal, |col| {
+                        let mut r = div().flex().items_center().flex_wrap().gap_1p5();
+                        r = r.child(
+                            div()
+                                .text_size(px((sm_px - 1.0).max(10.5)))
+                                .text_color(rgb(0x9aa7c7))
+                                .child("Tint:"),
+                        );
+                        for (id, op, lbl) in [
+                            ("set-bg-dim-35", 0.35_f32, "35%"),
+                            ("set-bg-dim-55", 0.55_f32, "55%"),
+                            ("set-bg-dim-72", 0.72_f32, "72%"),
+                            ("set-bg-dim-86", 0.86_f32, "86%"),
+                        ] {
+                            r = r.child(cockpit_btn(
+                                id,
+                                lbl,
+                                (self.backdrop_opacity - op).abs() < 0.04,
+                                sm_px,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.backdrop_opacity = op;
+                                    this.persist_state();
+                                    cx.notify();
+                                }),
+                            ));
+                        }
+                        col.child(r)
+                    })
+                    .when(self.background_mode == BackgroundMode::Image, |col| {
+                        col.child(
+                            div()
+                                .text_size(px((sm_px - 1.5).max(10.0)))
+                                .text_color(rgb(0x7f849c))
+                                .child("Custom image: ~/.config/fovea/backdrop.{png,jpg,webp}"),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(px(sm_px))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0x89b4fa))
+                            .child("Chrome Bridge"),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .gap_1p5()
-                            .child(cockpit_btn(
-                                "set-terrain",
-                                if self.show_terrain {
-                                    "Shaded Terrain: ON"
-                                } else {
-                                    "Shaded Terrain: OFF"
-                                },
-                                self.show_terrain,
-                                sm_px,
-                                cx.listener(|this, _, _, cx| {
-                                    this.show_terrain = !this.show_terrain;
-                                    this.persist_state();
-                                    cx.notify();
-                                }),
-                            ))
                             .child(cockpit_btn(
                                 "set-chrome-ring",
                                 if self.show_chrome_tabs {

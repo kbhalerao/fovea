@@ -10,10 +10,13 @@ mod state;
 mod vt;
 mod widgets;
 
-use gpui::{App, Bounds, Focusable, KeyBinding, QuitMode, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{
+    App, Bounds, Focusable, KeyBinding, QuitMode, WindowBackgroundAppearance, WindowBounds,
+    WindowOptions, prelude::*, px, size,
+};
 use gpui_platform::application;
 
-use crate::{actions::*, app::FoveaApp};
+use crate::{actions::*, app::FoveaApp, state::BackgroundMode};
 
 fn main() {
     application()
@@ -78,11 +81,20 @@ fn main() {
                 (None, size(px(3456.0), px(1944.0)))
             };
 
+            let initial_bg_mode = crate::state::load_persisted_state()
+                .map(|s| s.background_mode)
+                .unwrap_or(BackgroundMode::Image);
+
             let bounds = Bounds::centered(display_id, win_size, cx);
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     display_id,
+                    window_background: if initial_bg_mode == BackgroundMode::Transparent {
+                        WindowBackgroundAppearance::Transparent
+                    } else {
+                        WindowBackgroundAppearance::Opaque
+                    },
                     ..Default::default()
                 },
                 move |window, cx| {
