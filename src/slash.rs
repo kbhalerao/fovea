@@ -168,41 +168,6 @@ pub(crate) fn load_project_slash_commands(cwd: &str) -> Vec<SlashCmd> {
     out
 }
 
-pub(crate) fn extract_live_slash_query(screen: &str) -> Option<String> {
-    for line in screen
-        .lines()
-        .rev()
-        .filter(|l| !l.trim().is_empty())
-        .take(18)
-    {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("─") || trimmed.starts_with("› Message from") {
-            continue;
-        }
-        let rest_opt = trimmed
-            .strip_prefix('❯')
-            .or_else(|| trimmed.strip_prefix('›'))
-            .or_else(|| trimmed.strip_prefix('>'));
-        let Some(rest_raw) = rest_opt else {
-            continue;
-        };
-        let rest = rest_raw.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{00a0}');
-        let rest = rest.trim_end();
-        if !rest.starts_with('/') || rest.chars().any(char::is_whitespace) {
-            return None;
-        }
-        let after = &rest[1..];
-        if after
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
-        {
-            return Some(rest.to_string());
-        }
-        return None;
-    }
-    None
-}
-
 pub(crate) fn filter_slash_commands(all: &[SlashCmd], query: &str, limit: usize) -> Vec<SlashCmd> {
     let q = query.trim_start_matches('/').to_lowercase();
     let mut scored: Vec<(u8, &SlashCmd)> = Vec::new();
@@ -239,21 +204,6 @@ mod tests {
 
         let plain = "# Title\n\nFirst content line\nSecond line";
         assert_eq!(extract_md_description(plain), "First content line");
-    }
-
-    #[test]
-    fn extract_live_slash_query_detects_prompt_and_ignores_non_prompt() {
-        assert_eq!(
-            extract_live_slash_query("output\n────────\n❯ /comp"),
-            Some("/comp".to_string())
-        );
-        assert_eq!(
-            extract_live_slash_query("› /voice"),
-            Some("/voice".to_string())
-        );
-        assert_eq!(extract_live_slash_query("plain text /comp"), None);
-        assert_eq!(extract_live_slash_query("❯ hello world"), None);
-        assert_eq!(extract_live_slash_query("❯ /comp extra"), None);
     }
 
     #[test]

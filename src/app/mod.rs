@@ -24,7 +24,7 @@ use crate::{
 
 pub(crate) struct FoveaApp {
     pub(super) nodes: Vec<CarouselNode>,
-    pub(super) dismissed_stack: Vec<String>,
+    pub(super) ring_order: Vec<String>,
     pub(super) machines_summary: SharedString,
     pub(super) focused_addr: Option<String>,
     pub(super) focused_screen: SharedString,
@@ -83,8 +83,6 @@ pub(crate) struct FoveaApp {
     pub(super) global_slash_cmds: Vec<SlashCmd>,
     pub(super) project_slash_cmds: (String, Vec<SlashCmd>),
     pub(super) slash_selected: usize,
-    pub(super) slash_last_query: Option<String>,
-    pub(super) slash_dismissed_for: Option<String>,
 }
 
 impl Drop for FoveaApp {
@@ -120,7 +118,7 @@ impl FoveaApp {
 
         let mut app = Self {
             nodes: Vec::new(),
-            dismissed_stack: Vec::new(),
+            ring_order: Vec::new(),
             machines_summary: "connecting to herdr…".into(),
             focused_addr: None,
             focused_screen: "Connecting to live `hc ls` fleet…".into(),
@@ -178,8 +176,6 @@ impl FoveaApp {
             global_slash_cmds: load_global_slash_commands(),
             project_slash_cmds: (String::new(), Vec::new()),
             slash_selected: 0,
-            slash_last_query: None,
-            slash_dismissed_for: None,
         };
         app.start_terminal_receiver(cx);
         app.start_fleet_poller(cx);
@@ -272,7 +268,6 @@ impl FoveaApp {
                             {
                                 app.focused_screen = frame.prompt_tail_text.clone();
                                 app.vt_frame = Some(frame.clone());
-                                app.sync_slash_query_state();
                                 app.maybe_auto_bring_tab(&f_addr);
                                 changed_visible = true;
                             }

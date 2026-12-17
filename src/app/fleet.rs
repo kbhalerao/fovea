@@ -9,8 +9,8 @@ use crate::{
     actions::*,
     carousel::{
         Camera, CarouselNode, EffectiveStatus, FocusMode, NodeOrigin, PriorityRank, RING_CENTER_Z,
-        cylinder_plane_corners, lerp_f32, lerp_pt, point_in_quad, rank_session, wrap_angle,
-        wrap_angle_diff,
+        cylinder_plane_corners, lerp_f32, lerp_pt, point_in_quad, rank_session, ring_focus,
+        ring_promote_next, ring_step_next, ring_step_prev, wrap_angle, wrap_angle_diff,
     },
     chrome_bridge::{ChromeCommand, ChromeTab, match_related_tabs, truncate_chars, url_host},
     herdr::{HcLsOutput, fetch_hc_ls},
@@ -183,7 +183,8 @@ impl FoveaApp {
         } else {
             format!("local + {}", connected.join(", ")).into()
         };
-        let mut changed = self.machines_summary != new_machines_summary || self.nodes.is_empty();
+        let mut layout_changed = self.machines_summary != new_machines_summary || self.nodes.is_empty();
+        let mut changed = layout_changed;
         self.machines_summary = new_machines_summary;
 
         let mut existing: HashMap<String, CarouselNode> = self
@@ -207,6 +208,7 @@ impl FoveaApp {
         for (i, term) in output.terminals.into_iter().enumerate() {
             if let Some(mut node) = existing.remove(&term.address) {
                 let was_waiting = node.effective_status() == EffectiveStatus::Waiting;
+                let is_focused = self.focused_addr.as_deref() == Some(term.address.as_str());
                 let new_label: SharedString = term
                     .name
                     .clone()
@@ -223,14 +225,16 @@ impl FoveaApp {
                     .clone()
                     .map(SharedString::from)
                     .unwrap_or_else(|| node.cwd.clone());
-                if node.raw_status != term.status
-                    || node.turn != term.turn
+                let meta_changed = node.raw_status != term.status
                     || node.parent != term.parent
                     || node.labels != term.labels
                     || node.label != new_label
                     || node.workspace != new_ws
-                    || node.cwd != new_cwd
-                {
+                    || node.cwd != new_cwd;
+                if meta_changed {
+                    layout_changed = true;
+                    changed = true;
+                } else if node.turn != term.turn && is_focused {
                     changed = true;
                 }
                 node.raw_status = term.status;
@@ -243,13 +247,18 @@ impl FoveaApp {
                 let is_waiting = node.effective_status() == EffectiveStatus::Waiting;
                 if is_waiting && !was_waiting {
                     node.waiting_since = Some(now);
-                    // Newly waiting sessions re-enter the left incoming queue
-                    self.dismissed_stack.retain(|a| a != &node.address);
+                    node.dismissed_at = None;
+                    ring_promote_next(
+                        &mut self.ring_order,
+                        &node.address,
+                        self.focused_addr.as_deref(),
+                    );
                 } else if !is_waiting {
                     node.waiting_since = None;
                 }
                 self.nodes.push(node);
             } else {
+                layout_changed = true;
                 changed = true;
                 let spawn_theta = -0.35 - (i as f32 / total as f32) * 0.7;
                 self.nodes
@@ -258,19 +267,21 @@ impl FoveaApp {
         }
         // Any remaining non-chrome entries in `existing` were removed terminals
         if !existing.is_empty() {
+            layout_changed = true;
             changed = true;
         }
         self.nodes.extend(chrome_kept);
 
         let live_addrs: HashSet<String> = self.nodes.iter().map(|n| n.address.clone()).collect();
-        let prev_dismissed = self.dismissed_stack.len();
-        self.dismissed_stack.retain(|a| live_addrs.contains(a));
-        if self.dismissed_stack.len() != prev_dismissed {
+        let prev_ring = self.ring_order.len();
+        self.ring_order.retain(|a| live_addrs.contains(a));
+        if self.ring_order.len() != prev_ring {
+            layout_changed = true;
             changed = true;
         }
         self.prune_missing_pins();
 
-        if changed {
+        if layout_changed {
             self.recompute_carousel_targets();
         }
 
@@ -336,7 +347,7 @@ impl FoveaApp {
         }
 
         let live_addrs: HashSet<String> = self.nodes.iter().map(|n| n.address.clone()).collect();
-        self.dismissed_stack.retain(|a| live_addrs.contains(a));
+        self.ring_order.retain(|a| live_addrs.contains(a));
         self.prune_missing_pins();
         if let Some(ref f) = self.focused_addr
             && !live_addrs.contains(f)
@@ -349,6 +360,62 @@ impl FoveaApp {
             self.sync_live_screen_target();
         }
         self.recompute_carousel_targets();
+    }
+
+    pub(crate) fn sync_ring_order(&mut self) {
+        let live: HashSet<&str> = self.nodes.iter().map(|n| n.address.as_str()).collect();
+        self.ring_order.retain(|a| live.contains(a.as_str()));
+
+        let in_ring: HashSet<String> = self.ring_order.iter().cloned().collect();
+        let mut new_herdr: Vec<&CarouselNode> = Vec::new();
+        let mut new_chrome: Vec<&CarouselNode> = Vec::new();
+        for node in &self.nodes {
+            if !in_ring.contains(&node.address) {
+                if node.is_chrome() {
+                    new_chrome.push(node);
+                } else {
+                    new_herdr.push(node);
+                }
+            }
+        }
+        let cmp_rank = |a: &&CarouselNode, b: &&CarouselNode| {
+            b.rank
+                .score
+                .partial_cmp(&a.rank.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.address.cmp(&b.address))
+        };
+        new_herdr.sort_by(cmp_rank);
+        new_chrome.sort_by(cmp_rank);
+
+        if self.ring_order.is_empty() {
+            self.ring_order
+                .extend(new_herdr.into_iter().map(|n| n.address.clone()));
+            self.ring_order
+                .extend(new_chrome.into_iter().map(|n| n.address.clone()));
+        } else {
+            let mut ins_herdr = if self.focused_addr.is_some() && !self.ring_order.is_empty() {
+                1
+            } else {
+                0
+            };
+            for n in new_herdr {
+                self.ring_order.insert(ins_herdr, n.address.clone());
+                ins_herdr += 1;
+            }
+            let mut ins_chrome = (self.ring_order.len() / 2 + 1).min(self.ring_order.len());
+            for n in new_chrome {
+                self.ring_order.insert(ins_chrome, n.address.clone());
+                ins_chrome += 1;
+            }
+        }
+
+        if let Some(f) = self.focused_addr.clone()
+            && !self.is_pinned(&f)
+            && self.ring_order.first().map(String::as_str) != Some(f.as_str())
+        {
+            ring_focus(&mut self.ring_order, &f);
+        }
     }
 
     /// Assigns cylindrical `(theta, radius, elev_y, opacity)` and flat Overview tile
@@ -380,49 +447,20 @@ impl FoveaApp {
             node.is_dismissed_side = false;
         }
 
-        // Partition non-focused sessions into:
-        // - Left incoming queue (ranked by local decision policy)
-        // - Right dismissed trail (most recently dismissed closest to center-right)
-        let dismissed_set: HashSet<&str> =
-            self.dismissed_stack.iter().map(|s| s.as_str()).collect();
+        self.sync_ring_order();
 
-        let mut left_indices: Vec<usize> = Vec::new();
-        let mut right_indices: Vec<usize> = Vec::new();
-
-        for (i, node) in self.nodes.iter().enumerate() {
-            if self.focused_addr.as_deref() == Some(node.address.as_str()) {
-                continue;
-            }
-            if dismissed_set.contains(node.address.as_str()) {
-                right_indices.push(i);
-            } else {
-                left_indices.push(i);
-            }
-        }
-
-        left_indices.sort_by(|&a, &b| {
-            self.nodes[b]
-                .rank
-                .score
-                .partial_cmp(&self.nodes[a].rank.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| self.nodes[a].address.cmp(&self.nodes[b].address))
-        });
-
-        // Order right side so most recently dismissed sits closest to center-right
-        let stack_pos: HashMap<&str, usize> = self
-            .dismissed_stack
+        let addr_to_idx: HashMap<String, usize> = self
+            .nodes
             .iter()
-            .rev()
             .enumerate()
-            .map(|(rank, a)| (a.as_str(), rank))
+            .map(|(i, n)| (n.address.clone(), i))
             .collect();
-        right_indices.sort_by_key(|&i| {
-            stack_pos
-                .get(self.nodes[i].address.as_str())
-                .copied()
-                .unwrap_or(usize::MAX)
-        });
+        let ring_others: Vec<usize> = self
+            .ring_order
+            .iter()
+            .filter(|a| self.focused_addr.as_deref() != Some(a.as_str()))
+            .filter_map(|a| addr_to_idx.get(a).copied())
+            .collect();
 
         // Dynamic cylinder yield based on active Fovea panel width
         let w = f32::from(self.viewport.width).max(800.0);
@@ -432,37 +470,51 @@ impl FoveaApp {
         let tau = self.focus_mode.threshold();
 
         // Evenly distribute all non-focused items around the full 360° circular ring
-        // while keeping a clean gap behind the front Fovea card:
-        // Left queue runs counter-clockwise (-front_gap -> -PI), right dismissed trail
-        // runs clockwise (+front_gap -> +PI).
-        let n_ring = (left_indices.len() + right_indices.len()).max(1);
+        // in true ring-buffer order (`-front_gap` counter-clockwise around the back to `+front_gap`):
+        let n_ring = ring_others.len().max(1);
         let step = (std::f32::consts::TAU - 2.0 * front_gap) / (n_ring as f32);
 
-        for (q_idx, &idx) in left_indices.iter().enumerate() {
+        for (k, &idx) in ring_others.iter().enumerate() {
             let node = &mut self.nodes[idx];
-            node.queue_pos = Some(q_idx + 1);
-            let clears_tau = node.rank.urgency >= tau;
-            let th = wrap_angle(-front_gap - (q_idx as f32 + 0.5) * step);
-            let frontness = 0.5 + 0.5 * th.cos();
+            let th = wrap_angle(-front_gap - (k as f32 + 0.5) * step);
+            let is_right = th > 0.0;
+            node.is_dismissed_side = is_right;
+            node.queue_pos = (!is_right).then_some(k + 1);
 
-            let base_r = if clears_tau {
-                500.0
-            } else if node.is_chrome() {
-                600.0
-            } else {
-                565.0
-            };
-            let base_opacity = if clears_tau {
-                (0.55 + 0.34 * frontness).min(0.88)
-            } else if node.is_chrome() {
-                0.15 + 0.18 * frontness
-            } else {
-                match node.effective_status() {
-                    EffectiveStatus::Waiting | EffectiveStatus::Working => 0.22 + 0.24 * frontness,
-                    EffectiveStatus::Done => 0.12 + 0.14 * frontness,
-                }
-            };
+            let frontness = 0.5 + 0.5 * th.cos();
             let base_elev = 148.0 + (1.0 - th.cos()) * 42.0;
+            let (base_r, base_opacity) = if !is_right {
+                let clears_tau = node.rank.urgency >= tau;
+                let r = if clears_tau {
+                    500.0
+                } else if node.is_chrome() {
+                    600.0
+                } else {
+                    565.0
+                };
+                let op = if clears_tau {
+                    (0.55 + 0.34 * frontness).min(0.88)
+                } else if node.is_chrome() {
+                    0.15 + 0.18 * frontness
+                } else {
+                    match node.effective_status() {
+                        EffectiveStatus::Waiting | EffectiveStatus::Working => {
+                            0.22 + 0.24 * frontness
+                        }
+                        EffectiveStatus::Done => 0.12 + 0.14 * frontness,
+                    }
+                };
+                (r, op)
+            } else {
+                let is_working = node.effective_status() == EffectiveStatus::Working;
+                let r = if is_working { 575.0 } else { 610.0 };
+                let op = if is_working {
+                    0.18 + 0.16 * frontness
+                } else {
+                    0.11 + 0.14 * frontness
+                };
+                (r, op)
+            };
 
             node.target_theta = th;
             node.target_radius = base_r;
@@ -471,28 +523,6 @@ impl FoveaApp {
             node.rest_radius = base_r;
             node.rest_elev_y = base_elev;
             node.target_opacity = base_opacity;
-        }
-
-        for (r_idx, &idx) in right_indices.iter().enumerate() {
-            let node = &mut self.nodes[idx];
-            node.is_dismissed_side = true;
-            let th = wrap_angle(front_gap + (r_idx as f32 + 0.5) * step);
-            let frontness = 0.5 + 0.5 * th.cos();
-            let is_working = node.effective_status() == EffectiveStatus::Working;
-            let r = if is_working { 575.0 } else { 610.0 };
-            let elev = 148.0 + (1.0 - th.cos()) * 42.0;
-
-            node.target_theta = th;
-            node.target_radius = r;
-            node.target_elev_y = elev;
-            node.rest_theta = th;
-            node.rest_radius = r;
-            node.rest_elev_y = elev;
-            node.target_opacity = if is_working {
-                0.18 + 0.16 * frontness
-            } else {
-                0.11 + 0.14 * frontness
-            };
         }
 
         // Focused window sits dead-center at theta = 0, near viewer
@@ -567,24 +597,10 @@ impl FoveaApp {
     }
 
     pub(crate) fn next_incoming_address(&self) -> Option<String> {
-        self.nodes
+        self.ring_order
             .iter()
-            .filter(|n| {
-                self.focused_addr.as_deref() != Some(n.address.as_str()) && !n.is_dismissed_side
-            })
-            .max_by(|a, b| {
-                a.rank
-                    .score
-                    .partial_cmp(&b.rank.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|n| n.address.clone())
-            .or_else(|| {
-                self.dismissed_stack
-                    .iter()
-                    .find(|a| self.focused_addr.as_deref() != Some(a.as_str()))
-                    .cloned()
-            })
+            .find(|a| self.focused_addr.as_deref() != Some(a.as_str()))
+            .cloned()
             .or_else(|| {
                 self.nodes
                     .iter()
@@ -596,8 +612,11 @@ impl FoveaApp {
     pub(crate) fn focus_session(&mut self, addr: String, cx: &mut Context<Self>) {
         let already_on_plane = self.base_plane_addrs().iter().any(|a| a == &addr);
         self.overview_mode = false;
-        self.dismissed_stack.retain(|a| a != &addr);
+        if !already_on_plane {
+            ring_focus(&mut self.ring_order, &addr);
+        }
         if let Some(node) = self.nodes.iter_mut().find(|n| n.address == addr) {
+            node.dismissed_at = None;
             node.simulated_waiting = false;
             node.waiting_since = None;
             if already_on_plane {
@@ -621,8 +640,6 @@ impl FoveaApp {
         self.selection_head = None;
         self.selecting_mouse = false;
         self.slash_selected = 0;
-        self.slash_dismissed_for = None;
-        self.slash_last_query = None;
         self.refresh_project_slash_cmds_for(&addr);
         if !addr.starts_with("tab:") {
             if !same_addr {
@@ -642,48 +659,26 @@ impl FoveaApp {
         cx.notify();
     }
 
-    pub(crate) fn wrap_through_back_seam(&mut self, addr: &str) {
-        if let Some(node) = self.nodes.iter_mut().find(|n| n.address == addr) {
-            node.dismissed_at = None;
-            node.theta = -1.30;
-            node.theta_vel = 0.0;
-            node.radius = 1240.0;
-            node.radius_vel = 0.0;
-            node.opacity = 0.04;
-        }
-    }
-
     pub(crate) fn dismiss_and_pull_next(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
-        if let Some(cur) = self.focused_addr.clone() {
-            if let Some(node) = self.nodes.iter_mut().find(|n| n.address == cur) {
-                node.simulated_waiting = false;
-                node.waiting_since = None;
-                node.dismissed_at = Some((now, node.turn, node.raw_status.clone()));
-                // Launch the outgoing pane directly from dead-center out toward the right arc
-                node.theta = 0.0;
-                node.theta_vel = 1.15;
-                node.radius = 520.0;
-                node.opacity = 0.94;
-            }
-            self.dismissed_stack.retain(|a| a != &cur);
-            self.dismissed_stack.push(cur);
+        self.sync_ring_order();
+        if let Some(cur) = self.focused_addr.clone()
+            && self.ring_order.len() > 1
+            && let Some(node) = self.nodes.iter_mut().find(|n| n.address == cur)
+        {
+            node.simulated_waiting = false;
+            node.waiting_since = None;
+            node.dismissed_at = Some((now, node.turn, node.raw_status.clone()));
+            // Launch the outgoing pane directly from dead-center out toward the right arc
+            node.theta = 0.0;
+            node.theta_vel = 1.15;
+            node.radius = 520.0;
+            node.opacity = 0.94;
         }
 
-        // Rolling wrap-around: once the right-side dismissed trail fills,
-        // oldest dismissed windows recycle quietly behind the horizon to the left queue.
-        let max_right_trail = (self.nodes.len() / 3).clamp(3, 8);
-        while self.dismissed_stack.len() > max_right_trail {
-            let recycled = self.dismissed_stack.remove(0);
-            self.wrap_through_back_seam(&recycled);
-        }
-
-        self.recompute_carousel_targets();
-        if let Some(next_addr) = self.next_incoming_address() {
-            if self.dismissed_stack.iter().any(|a| a == &next_addr) {
-                self.dismissed_stack.retain(|a| a != &next_addr);
-                self.wrap_through_back_seam(&next_addr);
-            }
+        if let Some(next_addr) =
+            ring_step_next(&mut self.ring_order, self.focused_addr.as_deref())
+        {
             self.focus_session(next_addr, cx);
         } else {
             self.focused_addr = None;
@@ -693,12 +688,26 @@ impl FoveaApp {
     }
 
     pub(crate) fn recall_dismissed(&mut self, cx: &mut Context<Self>) {
-        if let Some(prev) = self.dismissed_stack.pop() {
-            if let Some(cur) = self.focused_addr.clone() {
-                // Put current back into left queue without marking dismissed
-                let _ = cur;
+        self.sync_ring_order();
+        if let Some(cur) = self.focused_addr.clone()
+            && self.ring_order.len() > 1
+            && let Some(node) = self.nodes.iter_mut().find(|n| n.address == cur)
+        {
+            node.dismissed_at = None;
+            // Rotate the current pane cleanly back toward the left arc
+            node.theta = 0.0;
+            node.theta_vel = -1.15;
+            node.radius = 520.0;
+            node.opacity = 0.94;
+        }
+
+        if let Some(prev_addr) =
+            ring_step_prev(&mut self.ring_order, self.focused_addr.as_deref())
+        {
+            if let Some(node) = self.nodes.iter_mut().find(|n| n.address == prev_addr) {
+                node.dismissed_at = None;
             }
-            self.focus_session(prev, cx);
+            self.focus_session(prev_addr, cx);
         }
     }
 
@@ -724,11 +733,11 @@ impl FoveaApp {
 
         if let Some(idx) = candidate {
             let addr = self.nodes[idx].address.clone();
-            self.dismissed_stack.retain(|a| a != &addr);
             let node = &mut self.nodes[idx];
             node.simulated_waiting = true;
             node.waiting_since = Some(now);
             node.dismissed_at = None;
+            ring_promote_next(&mut self.ring_order, &addr, self.focused_addr.as_deref());
             self.recompute_carousel_targets();
             cx.notify();
         }
@@ -1093,7 +1102,7 @@ impl FoveaApp {
         self.send_chrome_cmd("close", tab);
         let addr = format!("tab:{}", tab.id);
         self.nodes.retain(|n| n.address != addr);
-        self.dismissed_stack.retain(|a| a != &addr);
+        self.ring_order.retain(|a| a != &addr);
         if self.focused_addr.as_deref() == Some(addr.as_str()) {
             self.focused_addr = None;
             if let Some(next_addr) = self.next_incoming_address() {
@@ -1112,7 +1121,7 @@ impl FoveaApp {
         };
         let connected = guard
             .last_seen
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(15));
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(45));
         (guard.tabs.clone(), connected, guard.revision)
     }
 

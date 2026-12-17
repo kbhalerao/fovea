@@ -348,17 +348,23 @@ impl FoveaApp {
             // Related Chrome Tabs bar
             .when(chrome_connected || !related_tabs.is_empty(), |el| {
                 let mut bar = div()
+                    .h(px(34.0))
                     .px_4()
-                    .py_1p5()
                     .bg(rgb(0x111622))
                     .border_b_1()
                     .border_color(rgb(0x23293a))
+                    .overflow_hidden()
                     .flex()
                     .justify_between()
                     .items_center()
                     .gap_2();
 
-                let mut tabs_row = div().flex_1().flex().flex_wrap().items_center().gap_1p5();
+                let mut tabs_row = div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .gap_1p5();
                 if related_tabs.is_empty() {
                     tabs_row = tabs_row.child(
                         div()
@@ -565,14 +571,10 @@ impl FoveaApp {
                 el.child(panel)
             })
             .when_some(
-                if self.trm_open {
-                    self.active_trm_slash_completions()
-                        .map(|(q, m)| (true, q, m))
-                } else {
-                    self.active_slash_completions()
-                        .map(|(q, m)| (false, q, m))
-                },
-                |el, (is_trm, query, matches)| {
+                self.trm_open
+                    .then(|| self.active_trm_slash_completions())
+                    .flatten(),
+                |el, (query, matches)| {
                     let sel = self.slash_selected.min(matches.len().saturating_sub(1));
                     let mut panel = div()
                         .mx_4()
@@ -605,11 +607,7 @@ impl FoveaApp {
                                     div()
                                         .text_xs()
                                         .text_color(rgb(0x7f849c))
-                                        .child(if is_trm {
-                                            "↑↓ select · Tab complete"
-                                        } else {
-                                            "↑↓ select · Tab complete · ↵ run · Esc close"
-                                        }),
+                                        .child("↑↓ select · Tab complete"),
                                 ),
                         );
 
@@ -632,11 +630,7 @@ impl FoveaApp {
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(0x1a2234)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if is_trm {
-                                        this.apply_trm_slash_completion(&q_c, &name_c, cx);
-                                    } else {
-                                        this.complete_slash_in_pty(&q_c, &name_c, false, cx);
-                                    }
+                                    this.apply_trm_slash_completion(&q_c, &name_c, cx);
                                 }))
                                 .flex()
                                 .justify_between()
@@ -933,7 +927,7 @@ impl FoveaApp {
                             ))
                             .child(cockpit_btn(
                                 "btn-recall",
-                                "← Recall (Alt+P)",
+                                "← Prev (Alt+P)",
                                 false,
                                 cx.listener(|this, _, _, cx| this.recall_dismissed(cx)),
                             )),
@@ -966,6 +960,9 @@ impl FoveaApp {
         let entity = cx.entity().clone();
         let fallback_msg = self.focused_screen.clone();
         let active_mono_family = self.mono_font_family.clone();
+        let needs_font_init = !self.font_initialized || self.available_mono_fonts.is_empty();
+        let prev_cell_w = self.term_cell_w;
+        let prev_cell_h = self.term_cell_h;
 
         div()
             .id("fovea-vt-viewport")
@@ -1073,25 +1070,30 @@ impl FoveaApp {
                             let rows = (usable_h / cell_h).floor().clamp(10.0, 100.0) as u16;
                             live_terminal.resize(cols, rows);
                         }
-                        let _ = entity.update(cx, |app, _| {
-                            if app.available_mono_fonts.is_empty() {
-                                app.available_mono_fonts = installed.to_vec();
-                            }
-                            if !app.font_initialized {
-                                app.mono_font_family = installed
-                                    .first()
-                                    .cloned()
-                                    .map(SharedString::from)
-                                    .unwrap_or(target_family);
-                                app.font_initialized = true;
-                            }
-                            if (app.term_cell_w - measured_w).abs() > 0.01
-                                || (app.term_cell_h - cell_h).abs() > 0.01
-                            {
-                                app.term_cell_w = measured_w;
-                                app.term_cell_h = cell_h;
-                            }
-                        });
+                        if needs_font_init
+                            || (prev_cell_w - measured_w).abs() > 0.01
+                            || (prev_cell_h - cell_h).abs() > 0.01
+                        {
+                            let _ = entity.update(cx, |app, _| {
+                                if app.available_mono_fonts.is_empty() {
+                                    app.available_mono_fonts = installed.to_vec();
+                                }
+                                if !app.font_initialized {
+                                    app.mono_font_family = installed
+                                        .first()
+                                        .cloned()
+                                        .map(SharedString::from)
+                                        .unwrap_or(target_family);
+                                    app.font_initialized = true;
+                                }
+                                if (app.term_cell_w - measured_w).abs() > 0.01
+                                    || (app.term_cell_h - cell_h).abs() > 0.01
+                                {
+                                    app.term_cell_w = measured_w;
+                                    app.term_cell_h = cell_h;
+                                }
+                            });
+                        }
                         (measured_w, cell_h, base_font)
                     },
                     move |bounds, (cell_w, cell_h, base_font), window, cx| {
@@ -1292,7 +1294,7 @@ impl FoveaApp {
                     .items_center()
                     .child(cockpit_btn(
                         "tab-card-recall",
-                        "← Recall (Alt+P)",
+                        "← Prev (Alt+P)",
                         false,
                         cx.listener(|this, _, _, cx| this.recall_dismissed(cx)),
                     ))

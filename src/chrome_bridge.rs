@@ -13,7 +13,7 @@ use crate::carousel::CarouselNode;
 
 pub(crate) const CHROME_BRIDGE_ADDR: &str = "127.0.0.1:47821";
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChromeTab {
     pub(crate) id: i64,
     #[serde(rename = "windowId")]
@@ -49,6 +49,20 @@ pub(crate) struct ChromeBridgeShared {
 }
 
 pub(crate) type ChromeCmdQueue = Arc<(Mutex<VecDeque<ChromeCommand>>, Condvar)>;
+
+pub(crate) fn apply_tabs_update(
+    shared: &mut ChromeBridgeShared,
+    tabs: Vec<ChromeTab>,
+    now: Instant,
+) -> bool {
+    shared.last_seen = Some(now);
+    if shared.tabs == tabs {
+        return false;
+    }
+    shared.tabs = tabs;
+    shared.revision = shared.revision.wrapping_add(1);
+    true
+}
 
 pub(crate) fn start_chrome_bridge() -> (Arc<Mutex<ChromeBridgeShared>>, ChromeCmdQueue) {
     let shared = Arc::new(Mutex::new(ChromeBridgeShared::default()));
@@ -131,13 +145,14 @@ pub(crate) fn handle_bridge_conn(
             if let Ok(payload) = serde_json::from_slice::<ChromeTabsPayload>(body)
                 && let Ok(mut guard) = shared.lock()
             {
-                guard.tabs = payload.tabs;
-                guard.last_seen = Some(Instant::now());
-                guard.revision = guard.revision.wrapping_add(1);
+                apply_tabs_update(&mut guard, payload.tabs, Instant::now());
             }
             write_http_response(&mut stream, "text/plain", b"ok");
         }
         ("GET", "/cmd") => {
+            if let Ok(mut guard) = shared.lock() {
+                guard.last_seen = Some(Instant::now());
+            }
             let (lock, cvar) = &*queue;
             let cmd = if let Ok(mut guard) = lock.lock() {
                 if guard.is_empty() {
@@ -391,5 +406,33 @@ mod tests {
         assert_eq!(matched[0].1.as_ref(), "ref_url");
         assert_eq!(matched[1].1.as_ref(), "terminal URL");
         assert!(matched[2].1.as_ref().contains("fovea"));
+    }
+
+    #[test]
+    fn apply_tabs_update_only_bumps_revision_when_tabs_change() {
+        let mut shared = ChromeBridgeShared::default();
+        let tab1 = ChromeTab {
+            id: 1,
+            window_id: 10,
+            title: "Fovea".to_string(),
+            url: "http://localhost:3000".to_string(),
+            active: true,
+        };
+        let t0 = Instant::now();
+        assert!(apply_tabs_update(&mut shared, vec![tab1.clone()], t0));
+        assert_eq!(shared.revision, 1);
+        assert_eq!(shared.last_seen, Some(t0));
+
+        let t1 = t0 + Duration::from_secs(5);
+        assert!(!apply_tabs_update(&mut shared, vec![tab1.clone()], t1));
+        assert_eq!(shared.revision, 1);
+        assert_eq!(shared.last_seen, Some(t1));
+
+        let mut tab2 = tab1;
+        tab2.title = "Fovea Updated".to_string();
+        let t2 = t1 + Duration::from_secs(5);
+        assert!(apply_tabs_update(&mut shared, vec![tab2], t2));
+        assert_eq!(shared.revision, 2);
+        assert_eq!(shared.last_seen, Some(t2));
     }
 }

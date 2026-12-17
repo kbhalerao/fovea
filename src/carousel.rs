@@ -581,6 +581,59 @@ pub(crate) fn lerp_rect(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32), t: f32
     )
 }
 
+pub(crate) fn ring_step_next(ring: &mut Vec<String>, focused: Option<&str>) -> Option<String> {
+    if ring.is_empty() {
+        return None;
+    }
+    if let Some(f) = focused
+        && let Some(pos) = ring.iter().position(|a| a == f)
+    {
+        ring.rotate_left(pos);
+        if ring.len() > 1 {
+            ring.rotate_left(1);
+        }
+    }
+    ring.first().cloned()
+}
+
+pub(crate) fn ring_step_prev(ring: &mut Vec<String>, focused: Option<&str>) -> Option<String> {
+    if ring.is_empty() {
+        return None;
+    }
+    if let Some(f) = focused
+        && let Some(pos) = ring.iter().position(|a| a == f)
+    {
+        ring.rotate_left(pos);
+        if ring.len() > 1 {
+            ring.rotate_right(1);
+        }
+    } else if ring.len() > 1 {
+        ring.rotate_right(1);
+    }
+    ring.first().cloned()
+}
+
+pub(crate) fn ring_focus(ring: &mut Vec<String>, addr: &str) {
+    if let Some(pos) = ring.iter().position(|a| a == addr) {
+        ring.rotate_left(pos);
+    } else {
+        ring.insert(0, addr.to_string());
+    }
+}
+
+pub(crate) fn ring_promote_next(ring: &mut Vec<String>, addr: &str, focused: Option<&str>) {
+    if focused == Some(addr) {
+        return;
+    }
+    ring.retain(|a| a != addr);
+    let idx = if focused.is_some() && !ring.is_empty() {
+        1
+    } else {
+        0
+    };
+    ring.insert(idx, addr.to_string());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -670,5 +723,58 @@ mod tests {
         assert!(r_work.score > r_done.score);
         assert!(r_wait.score > r_dism.score);
         assert!(r_dism.reason.contains("dismissed"));
+    }
+
+    #[test]
+    fn ring_buffer_steps_bidirectionally_from_startup_and_wraps() {
+        let mut empty: Vec<String> = Vec::new();
+        assert_eq!(ring_step_next(&mut empty, None), None);
+        assert_eq!(ring_step_prev(&mut empty, None), None);
+
+        let mut single = vec!["a".to_string()];
+        assert_eq!(ring_step_next(&mut single, Some("a")).as_deref(), Some("a"));
+        assert_eq!(ring_step_prev(&mut single, Some("a")).as_deref(), Some("a"));
+
+        let mut ring = vec!["a".into(), "b".into(), "c".into(), "d".into()];
+        // Alt+P immediately at startup while focused on "a" wraps to "d"
+        let prev = ring_step_prev(&mut ring, Some("a")).unwrap();
+        assert_eq!(prev, "d");
+        assert_eq!(ring, vec!["d", "a", "b", "c"]);
+
+        // Alt+N returns straight back to "a"
+        let back = ring_step_next(&mut ring, Some("d")).unwrap();
+        assert_eq!(back, "a");
+        assert_eq!(ring, vec!["a", "b", "c", "d"]);
+
+        // Full 360° forward traversal visits every item and returns to "a"
+        let mut cur = "a".to_string();
+        let mut visited_fwd = Vec::new();
+        for _ in 0..4 {
+            cur = ring_step_next(&mut ring, Some(&cur)).unwrap();
+            visited_fwd.push(cur.clone());
+        }
+        assert_eq!(visited_fwd, vec!["b", "c", "d", "a"]);
+
+        // Full 360° backward traversal visits every item in reverse and returns to "a"
+        let mut visited_bwd = Vec::new();
+        for _ in 0..4 {
+            cur = ring_step_prev(&mut ring, Some(&cur)).unwrap();
+            visited_bwd.push(cur.clone());
+        }
+        assert_eq!(visited_bwd, vec!["d", "c", "b", "a"]);
+    }
+
+    #[test]
+    fn ring_focus_and_promote_preserve_neighbor_order() {
+        let mut ring = vec!["a".into(), "b".into(), "c".into(), "d".into()];
+        ring_focus(&mut ring, "c");
+        assert_eq!(ring, vec!["c", "d", "a", "b"]);
+
+        ring_promote_next(&mut ring, "a", Some("c"));
+        assert_eq!(ring, vec!["c", "a", "d", "b"]);
+
+        // Promoting the currently focused node is a no-op
+        ring_promote_next(&mut ring, "c", Some("c"));
+        assert_eq!(ring, vec!["c", "a", "d", "b"]);
     }
 }

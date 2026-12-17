@@ -1347,17 +1347,10 @@ pub(crate) fn encode_pty_key_down(
                 Some(format!("\x1b[{code}").into_bytes())
             }
         }
-        "delete" | "pageup" | "pagedown" => {
-            let num = match key {
-                "delete" => 3,
-                "pageup" => 5,
-                _ => 6,
-            };
-            if xterm_mod > 1 {
-                Some(format!("\x1b[{num};{xterm_mod}~").into_bytes())
-            } else {
-                Some(format!("\x1b[{num}~").into_bytes())
-            }
+        "insert" | "delete" | "pageup" | "pagedown" | "f1" | "f2" | "f3" | "f4" | "f5"
+        | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" => {
+            let kitty_event = report_events.then_some(if ev.is_held { 2 } else { 1 });
+            encode_special_key(key, xterm_mod, kitty_event)
         }
         _ => {
             if let Some(ch) = ev
@@ -1381,6 +1374,51 @@ pub(crate) fn encode_pty_key_down(
     }
 }
 
+fn encode_special_key(key: &str, xterm_mod: u8, kitty_event: Option<u8>) -> Option<Vec<u8>> {
+    match key {
+        "f1" | "f2" | "f3" | "f4" => {
+            let code = match key {
+                "f1" => 'P',
+                "f2" => 'Q',
+                "f3" => 'R',
+                _ => 'S',
+            };
+            if let Some(et) = kitty_event {
+                Some(format!("\x1b[1;{xterm_mod}:{et}{code}").into_bytes())
+            } else if xterm_mod > 1 {
+                Some(format!("\x1b[1;{xterm_mod}{code}").into_bytes())
+            } else {
+                Some(format!("\x1bO{code}").into_bytes())
+            }
+        }
+        "insert" | "delete" | "pageup" | "pagedown" | "f5" | "f6" | "f7" | "f8" | "f9"
+        | "f10" | "f11" | "f12" => {
+            let num = match key {
+                "insert" => 2,
+                "delete" => 3,
+                "pageup" => 5,
+                "pagedown" => 6,
+                "f5" => 15,
+                "f6" => 17,
+                "f7" => 18,
+                "f8" => 19,
+                "f9" => 20,
+                "f10" => 21,
+                "f11" => 23,
+                _ => 24,
+            };
+            if let Some(et) = kitty_event {
+                Some(format!("\x1b[{num};{xterm_mod}:{et}~").into_bytes())
+            } else if xterm_mod > 1 {
+                Some(format!("\x1b[{num};{xterm_mod}~").into_bytes())
+            } else {
+                Some(format!("\x1b[{num}~").into_bytes())
+            }
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn encode_pty_key_up(ev: &KeyUpEvent, kitty_flags: u32) -> Option<Vec<u8>> {
     if (kitty_flags & 0x02) == 0 {
         return None;
@@ -1397,7 +1435,10 @@ pub(crate) fn encode_pty_key_up(ev: &KeyUpEvent, kitty_flags: u32) -> Option<Vec
         "escape" => Some(format!("\x1b[27;{xterm_mod}:3u").into_bytes()),
         "tab" => Some(format!("\x1b[9;{xterm_mod}:3u").into_bytes()),
         "backspace" => Some(format!("\x1b[127;{xterm_mod}:3u").into_bytes()),
-        _ => {
+        key => {
+            if let Some(seq) = encode_special_key(key, xterm_mod, Some(3)) {
+                return Some(seq);
+            }
             if (kitty_flags & 0x08) != 0
                 && let Some(ch) = ev.keystroke.key_char.as_deref()
             {
@@ -1460,5 +1501,39 @@ mod tests {
         assert_eq!(frame.cursor, (0, 5));
         assert!(frame.lines[0].text.starts_with("OK hi"));
         assert_eq!(frame.lines[0].spans[0].fg, Hsla::from(rgb(0x98c379)));
+    }
+
+    #[test]
+    fn function_key_pty_encoding_handles_legacy_and_kitty_events() {
+        assert_eq!(encode_special_key("f1", 1, None), Some(b"\x1bOP".to_vec()));
+        assert_eq!(encode_special_key("f5", 1, None), Some(b"\x1b[15~".to_vec()));
+        assert_eq!(encode_special_key("f6", 1, None), Some(b"\x1b[17~".to_vec()));
+        assert_eq!(encode_special_key("insert", 1, None), Some(b"\x1b[2~".to_vec()));
+        assert_eq!(encode_special_key("f5", 1, Some(1)), Some(b"\x1b[15;1:1~".to_vec()));
+        assert_eq!(encode_special_key("f5", 1, Some(2)), Some(b"\x1b[15;1:2~".to_vec()));
+        assert_eq!(encode_special_key("f5", 1, Some(3)), Some(b"\x1b[15;1:3~".to_vec()));
+
+        let f5_down = KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("f5").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert_eq!(
+            encode_pty_key_down(&f5_down, 0, false, 0),
+            Some(b"\x1b[15~".to_vec())
+        );
+        assert_eq!(
+            encode_pty_key_down(&f5_down, 0x02, false, 0),
+            Some(b"\x1b[15;1:1~".to_vec())
+        );
+
+        let f5_up = KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("f5").unwrap(),
+        };
+        assert_eq!(encode_pty_key_up(&f5_up, 0), None);
+        assert_eq!(
+            encode_pty_key_up(&f5_up, 0x02),
+            Some(b"\x1b[15;1:3~".to_vec())
+        );
     }
 }

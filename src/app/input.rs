@@ -5,9 +5,7 @@ use gpui::{ClipboardItem, Context, KeyDownEvent, KeyUpEvent, Pixels, Point, Shar
 use crate::{
     actions::*,
     carousel::{CarouselNode, EffectiveStatus},
-    slash::{
-        SlashCmd, extract_live_slash_query, filter_slash_commands, load_project_slash_commands,
-    },
+    slash::{SlashCmd, filter_slash_commands, load_project_slash_commands},
     vt::{encode_pty_key_down, encode_pty_key_up},
 };
 
@@ -224,17 +222,6 @@ impl FoveaApp {
         }
     }
 
-    pub(crate) fn sync_slash_query_state(&mut self) {
-        let cur_q = extract_live_slash_query(self.focused_screen.as_ref());
-        if cur_q != self.slash_last_query {
-            self.slash_last_query = cur_q.clone();
-            self.slash_selected = 0;
-            if self.slash_dismissed_for != cur_q {
-                self.slash_dismissed_for = None;
-            }
-        }
-    }
-
     pub(crate) fn merged_slash_commands(&self) -> Vec<SlashCmd> {
         let mut seen: HashSet<String> = HashSet::new();
         let mut merged = Vec::with_capacity(self.project_slash_cmds.1.len() + self.global_slash_cmds.len());
@@ -249,27 +236,6 @@ impl FoveaApp {
             }
         }
         merged
-    }
-
-    pub(crate) fn active_slash_completions(&self) -> Option<(String, Vec<SlashCmd>)> {
-        if self.overview_mode || self.trm_open || self.vt_frame.is_none() {
-            return None;
-        }
-        let focused = self.focused_addr.as_deref()?;
-        if focused.starts_with("tab:") {
-            return None;
-        }
-        let query = extract_live_slash_query(self.focused_screen.as_ref())?;
-        if self.slash_dismissed_for.as_deref() == Some(query.as_str()) {
-            return None;
-        }
-        let merged = self.merged_slash_commands();
-        let matches = filter_slash_commands(&merged, &query, 8);
-        if matches.is_empty() {
-            None
-        } else {
-            Some((query, matches))
-        }
     }
 
     pub(crate) fn active_trm_at_completions(
@@ -335,29 +301,6 @@ impl FoveaApp {
         } else {
             Some((last_tok.to_string(), matches))
         }
-    }
-
-    pub(crate) fn complete_slash_in_pty(
-        &mut self,
-        typed: &str,
-        chosen: &str,
-        submit: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let mut bytes = if chosen.starts_with(typed) {
-            chosen.as_bytes()[typed.len()..].to_vec()
-        } else {
-            let mut b = vec![0x7f; typed.chars().count()];
-            b.extend_from_slice(chosen.as_bytes());
-            b
-        };
-        if submit {
-            bytes.push(b'\r');
-        }
-        self.slash_dismissed_for = Some(chosen.to_string());
-        self.slash_selected = 0;
-        self.send_pty_bytes(&bytes, cx);
-        cx.notify();
     }
 
     pub(crate) fn apply_trm_at_completion(&mut self, label: &str, addr: &str, cx: &mut Context<Self>) {
@@ -623,7 +566,21 @@ impl FoveaApp {
         if self.overview_mode {
             return;
         }
-        if mods.alt || mods.platform || mods.function {
+        let is_fn_key = matches!(
+            key,
+            "f1" | "f2"
+                | "f3"
+                | "f4"
+                | "f5"
+                | "f6"
+                | "f7"
+                | "f8"
+                | "f9"
+                | "f10"
+                | "f11"
+                | "f12"
+        );
+        if mods.alt || mods.platform || (mods.function && !is_fn_key) {
             return;
         }
         let focused_is_herdr = self
@@ -776,49 +733,6 @@ impl FoveaApp {
             return;
         }
 
-        if !mods.control
-            && !mods.shift
-            && let Some((query, matches)) = self.active_slash_completions()
-        {
-            match key {
-                "down" => {
-                    self.slash_selected = (self.slash_selected + 1) % matches.len();
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                "up" => {
-                    self.slash_selected = (self.slash_selected + matches.len() - 1) % matches.len();
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                "tab" => {
-                    let sel = self.slash_selected.min(matches.len() - 1);
-                    let chosen = matches[sel].name.to_string();
-                    self.complete_slash_in_pty(&query, &chosen, false, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "enter" => {
-                    let sel = self.slash_selected.min(matches.len() - 1);
-                    let chosen = matches[sel].name.to_string();
-                    self.complete_slash_in_pty(&query, &chosen, true, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "escape" => {
-                    self.slash_dismissed_for = Some(query);
-                    self.slash_selected = 0;
-                    self.send_pty_bytes(b"\x1b", cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                _ => {}
-            }
-        }
-
         let (kitty_flags, _, app_cursor, modify_other_keys) = self.live_terminal.modes();
         if let Some(bytes) = encode_pty_key_down(ev, kitty_flags, app_cursor, modify_other_keys) {
             self.send_pty_bytes(&bytes, cx);
@@ -831,7 +745,21 @@ impl FoveaApp {
             return;
         }
         let mods = &ev.keystroke.modifiers;
-        if mods.alt || mods.platform || mods.function {
+        let is_fn_key = matches!(
+            ev.keystroke.key.as_str(),
+            "f1" | "f2"
+                | "f3"
+                | "f4"
+                | "f5"
+                | "f6"
+                | "f7"
+                | "f8"
+                | "f9"
+                | "f10"
+                | "f11"
+                | "f12"
+        );
+        if mods.alt || mods.platform || (mods.function && !is_fn_key) {
             return;
         }
         if !self

@@ -180,7 +180,9 @@ impl Render for FoveaApp {
             && focus_theta.abs() < 0.05
             && overview_t <= 0.01
             && self.dock_hover_addr.is_none()
-            && self.peek_t <= 0.01;
+            && self.peek_t <= 0.01
+            && !self.trm_open
+            && !self.quick_find_open;
 
         let mut root = div()
             .id("fovea-root")
