@@ -198,6 +198,7 @@ impl Render for FoveaApp {
             .on_action(cx.listener(Self::on_toggle_curtain))
             .on_action(cx.listener(Self::on_toggle_show_tabs))
             .on_action(cx.listener(Self::on_close_focused_tab))
+            .on_action(cx.listener(Self::on_new_terminal))
             .on_action(cx.listener(Self::on_simulate_waiting))
             .on_action(cx.listener(Self::on_refresh))
             .on_action(cx.listener(Self::on_escape))
@@ -885,6 +886,13 @@ impl Render for FoveaApp {
                         )
                     })
                     .child(cockpit_btn(
+                        "hud-new-term",
+                        "+ New (Alt+Shift+N)",
+                        true,
+                        sm_px,
+                        cx.listener(|this, _, _, cx| this.spawn_new_terminal(cx)),
+                    ))
+                    .child(cockpit_btn(
                         "hud-curtain",
                         if self.curtain_down {
                             "Exit Fullscreen (Alt+F)"
@@ -1526,6 +1534,7 @@ impl Render for FoveaApp {
             ("Alt+F", "Fullscreen"),
             ("Alt+T", "TRM"),
             ("Alt+B", "Tab"),
+            ("Alt+Shift+N", "New"),
             ("Alt+Shift+X", "Close"),
             ("Alt+,", "Settings"),
         ]);

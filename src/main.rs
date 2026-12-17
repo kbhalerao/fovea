@@ -33,6 +33,7 @@ fn main() {
                 KeyBinding::new("alt-enter", ToggleCurtain, Some("Fovea")),
                 KeyBinding::new("alt-c", ToggleShowTabs, Some("Fovea")),
                 KeyBinding::new("alt-shift-x", CloseFocusedTab, Some("Fovea")),
+                KeyBinding::new("alt-shift-n", NewTerminal, Some("Fovea")),
                 KeyBinding::new("alt-shift-w", SimulateWaiting, Some("Fovea")),
                 KeyBinding::new("alt-r", RefreshFleet, Some("Fovea")),
                 KeyBinding::new("alt-escape", EscapeAction, Some("Fovea")),

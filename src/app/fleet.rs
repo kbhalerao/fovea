@@ -1138,6 +1138,76 @@ impl FoveaApp {
         }
     }
 
+    pub(crate) fn on_new_terminal(
+        &mut self,
+        _: &NewTerminal,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.spawn_new_terminal(cx);
+    }
+
+    pub(crate) fn spawn_new_terminal(&mut self, cx: &mut Context<Self>) {
+        self.send_feedback = Some(("Opening new terminal in ~…".into(), Instant::now()));
+        cx.notify();
+
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let output = std::process::Command::new("hc")
+                        .current_dir(&home)
+                        .args(["run", "--bg", "--json", "--no-parent", "--cwd", &home])
+                        .output()
+                        .map_err(|e| format!("failed to launch `hc`: {e}"))?;
+                    if !output.status.success() {
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        return Err(format!(
+                            "`hc run` failed ({}): {}",
+                            output.status,
+                            stderr.trim()
+                        ));
+                    }
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let new_addr = parse_new_terminal_addr(&stdout);
+                    let ls_result = fetch_hc_ls();
+                    Ok((new_addr, ls_result))
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                match outcome {
+                    Ok((new_addr, Ok(data))) => {
+                        app.poll_error = None;
+                        app.merge_fleet(data, cx);
+                        if let Some(addr) = new_addr
+                            && app.nodes.iter().any(|n| n.address == addr)
+                        {
+                            app.focus_session(addr.clone(), cx);
+                            app.send_feedback =
+                                Some((format!("Opened {addr} in ~").into(), Instant::now()));
+                        } else {
+                            app.send_feedback =
+                                Some(("Opened terminal in ~".into(), Instant::now()));
+                        }
+                    }
+                    Ok((_, Err(err))) => {
+                        app.send_feedback = Some((
+                            format!("Opened, refresh err: {err}").into(),
+                            Instant::now(),
+                        ));
+                    }
+                    Err(err) => {
+                        app.send_feedback = Some((err.into(), Instant::now()));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn on_simulate_waiting(
         &mut self,
         _: &SimulateWaiting,
@@ -1426,5 +1496,53 @@ impl FoveaApp {
             }
         }
         out
+    }
+}
+
+pub(crate) fn parse_new_terminal_addr(stdout: &str) -> Option<String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        for candidate in [
+            val.get("address").and_then(|v| v.as_str()),
+            val.get("terminal").and_then(|v| v.as_str()),
+            val.get("terminal")
+                .and_then(|v| v.get("address"))
+                .and_then(|v| v.as_str()),
+            val.get("id").and_then(|v| v.as_str()),
+        ] {
+            if let Some(s) = candidate.map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(s.to_string());
+            }
+        }
+    }
+    trimmed
+        .split_whitespace()
+        .next()
+        .map(|s| {
+            s.trim_matches(|c| c == ',' || c == ':' || c == '"')
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_new_terminal_addr;
+
+    #[test]
+    fn parse_new_terminal_addr_handles_json_and_plain_text() {
+        assert_eq!(parse_new_terminal_addr(""), None);
+        assert_eq!(
+            parse_new_terminal_addr(r#"{"address":"t9z","state":"live"}"#).as_deref(),
+            Some("t9z")
+        );
+        assert_eq!(
+            parse_new_terminal_addr(r#"{"terminal":{"address":"t42"}}"#).as_deref(),
+            Some("t42")
+        );
+        assert_eq!(parse_new_terminal_addr("t17\n").as_deref(), Some("t17"));
     }
 }

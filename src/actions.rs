@@ -9,6 +9,7 @@ actions!(
         ToggleCurtain,
         ToggleShowTabs,
         CloseFocusedTab,
+        NewTerminal,
         SimulateWaiting,
         RefreshFleet,
         EscapeAction,
