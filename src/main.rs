@@ -21,7 +21,34 @@ use gpui_platform::application;
 
 use crate::{actions::*, app::FoveaApp, state::BackgroundMode};
 
+/// Reads `KEY=value` lines from `~/.config/fovea/env`. A variable already set in the shell wins.
+fn load_env_file() {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(std::path::Path::new(&home).join(".config/fovea/env")) else {
+        return;
+    };
+    for (key, value) in parse_env(&text) {
+        if std::env::var_os(&key).is_none() {
+            // SAFETY: this runs first in `main`, before any other thread exists.
+            unsafe { std::env::set_var(key, value) };
+        }
+    }
+}
+
+fn parse_env(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| l.strip_prefix("export ").unwrap_or(l).split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().trim_matches(['"', '\'']).to_string()))
+        .filter(|(k, _)| !k.is_empty())
+        .collect()
+}
+
 fn main() {
+    load_env_file();
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {
@@ -110,4 +137,14 @@ fn main() {
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn env_file_takes_plain_quoted_and_exported_lines() {
+        let got = super::parse_env("# note\n\nA=1\nexport B = \"two\"\nC='x=y'\n=bad\n");
+        let want = [("A", "1"), ("B", "two"), ("C", "x=y")].map(|(k, v)| (k.to_string(), v.to_string()));
+        assert_eq!(got, want);
+    }
 }

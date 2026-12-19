@@ -38,6 +38,8 @@ The full rules are in [`docs/decision-model.md`](docs/decision-model.md).
 
 To tell an ask from a finished report, Fovea can send each stop message to a classifier. Set `FOVEA_DECIDE_URL` to an endpoint that takes the `decide` request in `src/attention.rs`. Without it, Fovea uses a keyword rule.
 
+Fovea reads `KEY=value` lines from `~/.config/fovea/env` at startup, so settings such as `FOVEA_DECIDE_URL` need no shell profile. A variable set in the shell takes precedence.
+
 The flow score writes counts, never text, to `~/.local/state/fovea/flow.jsonl`, so you can tune it against your own day.
 
 ## Keys
