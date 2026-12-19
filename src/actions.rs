@@ -1,0 +1,38 @@
+use gpui::actions;
+
+actions!(
+    fovea,
+    [
+        DismissAndNext,
+        RecallDismissed,
+        ToggleOverview,
+        ToggleCurtain,
+        ToggleShowTabs,
+        CloseFocusedTab,
+        NewTerminal,
+        SimulateWaiting,
+        RefreshFleet,
+        EscapeAction,
+        SetDeepFocus,
+        SetFlow,
+        SetPollStack,
+        ShrinkFovea,
+        ExpandFovea,
+        BringRelatedTab,
+        ToggleAutoBring,
+        ToggleTrm,
+        ToggleQuickFind,
+        TogglePinFocused,
+        ToggleSettings,
+        ToggleDock,
+        UnpinAll,
+        NextPinned,
+        PrevPinned,
+        SelectRelated1,
+        SelectRelated2,
+        SelectRelated3,
+        SelectRelated4,
+        SelectRelated5,
+        SelectRelated6
+    ]
+);
